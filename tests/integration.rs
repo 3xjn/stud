@@ -1,15 +1,213 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rbx_dom_weak::{
+    types::{
+        BinaryString, CFrame, Color3, Content, ContentId, Enum, Matrix3, UDim, UDim2, Variant,
+        Vector2, Vector3,
+    },
+    ustr, Instance, WeakDom,
+};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 use stud::{commands, mcp_client::hidden_command, project, sync};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn extracted_project_metadata_and_attributes() {
+    let f = Fixture::new();
+    f.write("src/init.meta.json", r#"{"attributes":{"label":"hello","enabled":true},"properties":{"ClipsDescendantsSupportsRotation":{"Enum":2},"Negative":{"Enum":-1},"Unsigned":{"Enum":18446744073709551615}}}"#);
+    let path = f.write("default.project.json", r#"{"tree":{"ReplicatedStorage":{"$path":"src","$attributes":{"label":"override","count":3},"Appearance":{"$className":"SurfaceAppearance","$properties":{"AlphaMode":"Transparency"}}}}}"#);
+    let p = project::load(&path).unwrap();
+    let node = p
+        .nodes
+        .iter()
+        .find(|n| n.key() == "ReplicatedStorage")
+        .unwrap();
+    assert!(node.properties.is_empty());
+    assert_eq!(
+        node.attributes,
+        serde_json::from_value(json!({"label":"override","enabled":true,"count":3})).unwrap()
+    );
+    assert_eq!(
+        project::property("AlphaMode", &json!("Transparency")).unwrap(),
+        "Enum[\"AlphaMode\"][\"Transparency\"]"
+    );
+    let fingerprint = sync::fingerprint_code(&p).unwrap();
+    assert!(fingerprint.contains("pcall(function() return n:GetAttribute(\"count\")==3 end)"));
+    let writes = sync::batches(&p.nodes, &[], false).unwrap();
+    assert!(writes[0].contains("n:SetAttribute(\"label\",\"override\")"));
+    assert!(!writes[0].contains("ClipsDescendantsSupportsRotation"));
+    assert!(full_moon::parse(&fingerprint).is_ok());
+    assert!(full_moon::parse(&writes[0]).is_ok());
+    let props = p
+        .nodes
+        .iter()
+        .map(|n| (n.key(), true))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    f.write(
+        "snapshot.json",
+        &json!({"fingerprints":sync::desired_fingerprints(&p),"properties":props,"paths":{}})
+            .to_string(),
+    );
+    assert_eq!(f.run(&["sync"])["unchanged"], p.nodes.len());
+    f.write("snapshot.json", &json!({"fingerprints":sync::desired_fingerprints(&p),"properties":{"ReplicatedStorage":false,"ReplicatedStorage.Appearance":true},"paths":{}}).to_string());
+    assert_eq!(f.run(&["sync"])["changed"], 1);
+}
+
+#[test]
+fn glob_ignores_resolve_relative_paths_and_skip_before_parsing() {
+    let f = Fixture::new();
+    f.write("src/keep.luau", "return true");
+    f.write("src/nested/keep.server.luau", "return true");
+    f.write("src/assets/bad.model.json", "invalid json");
+    f.write("src/nested/assets/bad.json", "invalid json");
+    f.write("src/ignored.json", "invalid json");
+    f.write("src/keep.meta.json", "invalid json");
+    f.write("src/init.server.luau", "server init");
+    f.write("src/init.client.luau", "client init");
+    f.write("skip.server.luau", "ignored");
+    f.write("src/image.png", "ignored");
+    let path = f.write("config/deep/extracted.project.json", r#"{"globIgnorePaths":["../../src/**/assets/**","../../src/**/ignored.json","../../src/*.meta.json","../../src/init.*.luau","../../*.server.luau","../../src/**/*.png"],"tree":{"ReplicatedStorage":{"$path":"../../src"},"ServerScriptService":{"$path":"../../skip.server.luau"}}}"#);
+    let p = project::load(&path).unwrap();
+    let keys = p.nodes.iter().map(|n| n.key()).collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            "ReplicatedStorage",
+            "ReplicatedStorage.keep",
+            "ReplicatedStorage.nested",
+            "ReplicatedStorage.nested.keep"
+        ]
+    );
+    // Both zero-directory and nested matches, including Windows separators.
+    f.write("src/nested/bad.json", "invalid json");
+    f.write("src/bad.json", "invalid json");
+    let path = f.write("default.project.json", r#"{"globIgnorePaths":["**/assets/**","**/*.png","**/bad.json","**/ignored.json","**/*.meta.json","**/init.*.luau","src\\nested\\**"],"tree":{"ReplicatedStorage":{"$path":"src"}}}"#);
+    let p = project::load(&path).unwrap();
+    assert_eq!(p.nodes.len(), 2);
+    assert_eq!(p.nodes[1].key(), "ReplicatedStorage.keep");
+}
+
+#[test]
+fn unanchored_glob_ignores_files_in_sibling_mounts() {
+    let f = Fixture::new();
+    f.write(
+        "sibling/Il2CppHostMethods.json",
+        "invalid JSON must be ignored",
+    );
+    f.write("sibling/nested/Il2CppHostMethods.json", "also ignored");
+    f.write("sibling/keep.luau", "return true");
+    f.write("sibling/nested/keep.luau", "return false");
+    let path = f.write("project/deep/extracted.project.json", r#"{"globIgnorePaths":["**/Il2CppHostMethods.json"],"tree":{"ReplicatedStorage":{"$path":"../../sibling"}}}"#);
+    let p = project::load(&path).unwrap();
+    assert_eq!(
+        p.nodes.iter().map(|n| n.key()).collect::<Vec<_>>(),
+        [
+            "ReplicatedStorage",
+            "ReplicatedStorage.keep",
+            "ReplicatedStorage.nested",
+            "ReplicatedStorage.nested.keep"
+        ]
+    );
+    // The same unanchored behavior applies to a bare recursive wildcard.
+    f.write(
+        "project/deep/extracted.project.json",
+        r#"{"globIgnorePaths":["**"],"tree":{"ReplicatedStorage":{"$path":"../../sibling"}}}"#,
+    );
+    assert!(project::load(&path).unwrap().nodes.is_empty());
+}
+
+#[test]
+fn chunked_fingerprints_reassemble_wrapped_responses_and_cleanup_on_error() {
+    let f = Fixture::new();
+    f.project();
+    let p = project::load(&f.root).unwrap();
+    let props = p
+        .nodes
+        .iter()
+        .map(|n| (n.key(), true))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let snapshot = json!({"fingerprints":sync::desired_fingerprints(&p),"properties":props,"paths":{},"padding":"x".repeat(250000)});
+    f.write("snapshot.json", &snapshot.to_string());
+    let result = parsed(
+        f.command("chunked")
+            .args(["sync", "--dry-run"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["unchanged"], p.nodes.len());
+    let audit = f.audit();
+    let calls = tool(&audit, "execute_luau");
+    assert_eq!(calls.len(), 4);
+    for call in calls {
+        let code = call["params"]["arguments"]["code"].as_str().unwrap();
+        assert!(full_moon::parse(code).is_ok(), "{code}");
+    }
+    let before = f.audit().len();
+    let failure = f
+        .command("chunk-error")
+        .args(["sync", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stdout).contains("chunk fetch failed"));
+    let audit = f.audit();
+    let calls = tool(&audit[before..], "execute_luau");
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2]["params"]["arguments"]["code"]
+        .as_str()
+        .unwrap()
+        .contains("-- stud:fingerprint-cleanup"));
+}
+
+#[test]
+fn small_instances_batch_at_four_hundred() {
+    let f = Fixture::new();
+    for i in 0..850 {
+        f.write(&format!("src/m{i}.luau"), "return 1");
+    }
+    f.write(
+        "default.project.json",
+        r#"{"tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+    );
+    let p = project::load(&f.root).unwrap();
+    let batches = sync::batches(&p.nodes, &[], false).unwrap();
+    assert_eq!(batches.len(), 3);
+    assert_eq!(batches[0].matches("do local n=ensure(").count(), 400);
+    assert_eq!(f.run(&["sync"])["added"], 851);
+}
+
+#[test]
+fn root_attributes_and_ignored_missing_files() {
+    let f = Fixture::new();
+    let path = f.write("default.project.json", r#"{"globIgnorePaths":["**/*.png"],"tree":{"$attributes":{"version":1},"ReplicatedStorage":{"Image":{"$path":"missing.png"}}}}"#);
+    let p = project::load(&path).unwrap();
+    assert_eq!(p.nodes.len(), 2);
+    assert!(p.nodes[0].path.is_empty());
+    assert_eq!(p.nodes[0].attributes["version"], 1);
+    assert!(
+        sync::batches(&p.nodes, &[], false).unwrap()[0].contains("n:SetAttribute(\"version\",1)")
+    );
+    // Do not skip malformed enum objects or noninteger payloads as serialized enums.
+    for value in [json!({"Enum":2,"other":true}), json!({"Enum":2.5})] {
+        f.write(
+            "default.project.json",
+            &json!({"tree":{"Workspace":{"$properties":{"Unsupported":value}}}}).to_string(),
+        );
+        assert!(project::load(&path).is_err());
+    }
+}
+
 struct Fixture {
     root: PathBuf,
 }
@@ -87,6 +285,502 @@ fn tool<'a>(audit: &'a [Value], name: &str) -> Vec<&'a Value> {
         .iter()
         .filter(|v| v["params"]["name"] == name)
         .collect()
+}
+
+fn instance<'a>(dom: &'a WeakDom, path: &[&str]) -> &'a Instance {
+    path.iter().fold(dom.root(), |parent, name| {
+        parent
+            .children()
+            .iter()
+            .map(|&child| dom.get_by_ref(child).unwrap())
+            .find(|child| child.name == *name)
+            .unwrap_or_else(|| panic!("missing {path:?}"))
+    })
+}
+
+#[test]
+fn build_binary_and_xml_places_roundtrip_without_studio() {
+    let f = Fixture::new();
+    f.project();
+    f.write("src/util.luau", "return 42\n");
+    f.write("src/readme.txt", "hello\nworld\n");
+    f.write("default.project.json", &json!({"tree": {
+        "$className": "DataModel", "$attributes": {"RootFlag": true},
+        "Workspace": {"Part": {"$className": "Part", "$properties": {
+            "CFrame": [1, 2, 3, 0, -1, 0, 1, 0, 0, 0, 0, 1], "Transparency": 0.25, "Size": [4, 5, 6]
+        }, "SurfaceAppearance": {
+            "$properties": {"AlphaMode": "Transparency", "ColorMap": "rbxassetid://123"},
+            "$className": "SurfaceAppearance"
+        }}},
+        "ReplicatedStorage": {"App": {"$path": "src"}},
+        "ServerScriptService": {"Server": {"$className": "Script", "$properties": {
+            "Source": "return 5", "RunContext": "Enum.RunContext.Server"
+        }}},
+        "ServerStorage": {"Integer": {"$className": "IntValue", "$properties": {"Value": 9_007_199_254_740_993_i64}},
+            "Number": {"$className": "NumberValue", "$properties": {"Value": 12.3456789}}},
+        "HttpService": {},
+        "SoundService": {"Theme": {"$className": "Sound", "$properties": {"SoundId": "rbxassetid://456"}}},
+        "Lighting": {"$properties": {"Technology": {"Enum": "Enum.Technology.Future"}, "Ambient": [0.1, 0.2, 0.3]}},
+        "Players": {"$properties": {"CharacterAutoLoads": false}},
+        "StarterPlayer": {"$properties": {"DevComputerMovementMode": "Scriptable", "EnableMouseLockOption": false},
+            "StarterPlayerScripts": {}, "StarterCharacterScripts": {}},
+        "StarterGui": {"$properties": {"ClipsDescendantsSupportsRotation": {"Enum": 2}},
+            "$attributes": {"Unity2LuauRotatedDescendantClipping": true, "Label": "hello", "Scale": 1.25, "Origin": [1, 2, 3]},
+            "Screen": {"$className": "ScreenGui", "$properties": {"DisplayOrder": 7},
+              "Image": {"$className": "ImageLabel", "$properties": {
+                "AnchorPoint": [0.25, 0.75], "Size": [0.5, 24, 1.0, -8], "Image": "rbxassetid://789"
+            }}}}
+    }}).to_string());
+    let cases = [("place.rbxl", true), ("place.rbxlx", false)];
+    for (path, binary) in cases {
+        let result = parsed(
+            f.command("")
+                .env("STUD_MCP_BIN", f.root.join("missing-mcp.exe"))
+                .args(["build", ".", "-o", path])
+                .output()
+                .unwrap(),
+        );
+        let bytes = fs::read(f.root.join(path)).unwrap();
+        assert_eq!(result["path"], path);
+        assert_eq!(result["bytes"], bytes.len());
+        assert!(result["elapsed_ms"].is_u64());
+        let dom = if binary {
+            rbx_binary::from_reader(bytes.as_slice()).unwrap()
+        } else {
+            rbx_xml::from_reader_default(bytes.as_slice()).unwrap()
+        };
+        let project = project::load(&f.root).unwrap();
+        assert_eq!(result["instances"], project.nodes.len() - 1);
+        assert_eq!(dom.descendants().count() - 1, project.nodes.len() - 1);
+        for node in &project.nodes {
+            let path = node.path.iter().map(String::as_str).collect::<Vec<_>>();
+            let actual = instance(&dom, &path);
+            assert_eq!(actual.class, ustr(&node.class), "{path:?}");
+            if let Some(source) = &node.source {
+                assert_eq!(
+                    actual.properties[&ustr("Source")],
+                    Variant::String(source.clone()),
+                    "{path:?}"
+                );
+            }
+        }
+        let prop = |path: &[&str], name: &str| &instance(&dom, path).properties[&ustr(name)];
+        assert_eq!(
+            prop(&["ReplicatedStorage", "App", "readme"], "Value"),
+            &Variant::String("hello\nworld\n".into())
+        );
+        let enum_prop = |path: &[&str], property: &str, value: u32| {
+            assert_eq!(prop(path, property), &Variant::Enum(Enum::from_u32(value)));
+        };
+        let surface = &["Workspace", "Part", "SurfaceAppearance"];
+        enum_prop(surface, "AlphaMode", 1);
+        let assert_content = |actual: &Variant, uri: &str| {
+            assert!(
+                actual == &Variant::Content(Content::from_uri(uri))
+                    || actual == &Variant::ContentId(ContentId::from(uri)),
+                "{actual:?}"
+            );
+        };
+        assert_content(prop(surface, "ColorMapContent"), "rbxassetid://123");
+        assert_content(
+            prop(&["SoundService", "Theme"], "AudioContent"),
+            "rbxassetid://456",
+        );
+        let part = &["Workspace", "Part"];
+        assert_eq!(
+            prop(part, "CFrame"),
+            &Variant::CFrame(CFrame::new(
+                Vector3::new(1.0, 2.0, 3.0),
+                Matrix3::new(
+                    Vector3::new(0.0, -1.0, 0.0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 0.0, 1.0)
+                )
+            ))
+        );
+        assert_eq!(
+            prop(part, "Size"),
+            &Variant::Vector3(Vector3::new(4.0, 5.0, 6.0))
+        );
+        assert_eq!(prop(part, "Transparency"), &Variant::Float32(0.25));
+        assert_eq!(
+            prop(&["ServerStorage", "Integer"], "Value"),
+            &Variant::Int64(9_007_199_254_740_993)
+        );
+        assert_eq!(
+            prop(&["ServerStorage", "Number"], "Value"),
+            &Variant::Float64(12.3456789)
+        );
+        assert_eq!(
+            prop(&["StarterGui", "Screen"], "DisplayOrder"),
+            &Variant::Int32(7)
+        );
+        let image = &["StarterGui", "Screen", "Image"];
+        assert_content(prop(image, "ImageContent"), "rbxassetid://789");
+        assert_eq!(
+            prop(image, "AnchorPoint"),
+            &Variant::Vector2(Vector2::new(0.25, 0.75))
+        );
+        assert_eq!(
+            prop(image, "Size"),
+            &Variant::UDim2(UDim2::new(UDim::new(0.5, 24), UDim::new(1.0, -8)))
+        );
+        assert_eq!(
+            prop(&["Lighting"], "Ambient"),
+            &Variant::Color3(Color3::new(0.1, 0.2, 0.3))
+        );
+        enum_prop(&["Lighting"], "Technology", 4);
+        enum_prop(&["ServerScriptService", "Server"], "RunContext", 1);
+        enum_prop(&["StarterPlayer"], "DevComputerMovementMode", 3);
+        enum_prop(&["StarterGui"], "ClipsDescendantsSupportsRotation", 2);
+        assert_eq!(
+            prop(&["StarterPlayer"], "EnableMouseLockOption"),
+            &Variant::Bool(false)
+        );
+        assert_eq!(
+            prop(&["Players"], "CharacterAutoLoads"),
+            &Variant::Bool(false)
+        );
+        let Variant::Attributes(attrs) = prop(&["StarterGui"], "Attributes") else {
+            panic!("expected StarterGui attributes");
+        };
+        assert_eq!(
+            attrs.get("Unity2LuauRotatedDescendantClipping"),
+            Some(&Variant::Bool(true))
+        );
+        assert_eq!(
+            attrs.get("Label"),
+            Some(&Variant::BinaryString(BinaryString::from(
+                b"hello".as_slice()
+            )))
+        );
+        assert_eq!(attrs.get("Scale"), Some(&Variant::Float64(1.25)));
+        assert_eq!(
+            attrs.get("Origin"),
+            Some(&Variant::Vector3(Vector3::new(1.0, 2.0, 3.0)))
+        );
+        assert!(sync::batches(&project.nodes, &[], false)
+            .unwrap()
+            .iter()
+            .all(|code| !code.contains("ClipsDescendantsSupportsRotation")));
+    }
+    assert!(f.audit().is_empty());
+    assert!(f.run(&["sync", "--dry-run"])["added"].as_u64().unwrap() > 0);
+    assert!(tool(&f.audit(), "execute_luau").iter().all(|call| !call
+        .to_string()
+        .contains("ClipsDescendantsSupportsRotation")));
+}
+
+const MOCK_API_KEY: &str = "stud-mock-api-key-012345";
+
+struct CloudRequest {
+    line: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn mock_cloud(
+    responses: Vec<(&'static str, String)>,
+) -> (String, thread::JoinHandle<Vec<CloudRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        responses.into_iter().map(|(status, response)| {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut headers = BTreeMap::new();
+            loop {
+                let mut header = String::new();
+                assert!(reader.read_line(&mut header).unwrap() > 0);
+                if header == "\r\n" {
+                    break;
+                }
+                let (name, value) = header.split_once(':').unwrap();
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            let length = headers.get("content-length").map_or(0, |n| n.parse().unwrap());
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            CloudRequest { line: line.trim().to_owned(), headers, body }
+        }).collect()
+    });
+    (format!("http://{address}"), thread)
+}
+
+fn cloud_command(f: &Fixture, url: &str) -> Command {
+    let mut command = f.command("");
+    command
+        .env("STUD_OPEN_CLOUD_BASE_URL", url)
+        .env("USERPROFILE", f.root.join("home"))
+        .env("STUD_MCP_BIN", f.root.join("missing-mcp.exe"));
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "ROBLOX_OPEN_CLOUD_API_KEY",
+        "STUD_API_KEY",
+        "ROBLOX_API_KEY",
+        "STUD_API_KEY_FILE",
+    ] {
+        command.env_remove(name);
+        command.env_remove(name.to_ascii_lowercase());
+    }
+    command
+}
+
+fn assert_upload(request: &CloudRequest, version_type: &str, content_type: &str, key: &str) {
+    assert_eq!(
+        request.line,
+        format!("POST /universes/v1/34/places/12/versions?versionType={version_type} HTTP/1.1")
+    );
+    assert_eq!(request.headers["x-api-key"], key);
+    assert_eq!(request.headers["content-type"], content_type);
+}
+
+#[test]
+fn publish_project_resolves_universe_and_uploads_binary_without_files() {
+    let f = Fixture::new();
+    f.write(
+        "default.project.json",
+        r#"{"placeId":12,"tree":{"Workspace":{}}}"#,
+    );
+    let temp = f.root.join("temp");
+    fs::create_dir(&temp).unwrap();
+    let (url, server) = mock_cloud(vec![
+        ("200 OK", r#"{"universeId":34}"#.into()),
+        ("200 OK", r#"{"versionNumber":56}"#.into()),
+    ]);
+    let result = parsed(
+        cloud_command(&f, &url)
+            .env("ROBLOX_OPEN_CLOUD_API_KEY", format!(" {MOCK_API_KEY}\n"))
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env("TMPDIR", &temp)
+            .arg("publish")
+            .output()
+            .unwrap(),
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[0].line,
+        "GET /universes/v1/places/12/universe HTTP/1.1"
+    );
+    assert!(!requests[0].headers.contains_key("x-api-key"));
+    assert_upload(
+        &requests[1],
+        "Published",
+        "application/octet-stream",
+        MOCK_API_KEY,
+    );
+    let dom = rbx_binary::from_reader(requests[1].body.as_slice()).unwrap();
+    assert_eq!(instance(&dom, &["Workspace"]).class, ustr("Workspace"));
+    assert_eq!(result["place_id"], 12);
+    assert_eq!(result["universe_id"], 34);
+    assert_eq!(result["version_number"], 56);
+    assert_eq!(result["version_type"], "Published");
+    assert_eq!(result["restarted_servers"], false);
+    assert_eq!(result["instances"], 1);
+    assert_eq!(result["bytes"], requests[1].body.len());
+    assert!(result["elapsed_ms"].is_u64());
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(temp).unwrap().count(), 0);
+}
+
+#[test]
+fn publish_prebuilt_places_and_restart_only_after_a_live_upload() {
+    let f = Fixture::new();
+    f.write(
+        "default.project.json",
+        r#"{"servePlaceIds":[12],"gameId":34,"tree":{"Workspace":{}}}"#,
+    );
+    let key_file = f.write("secret.key", &format!("\r\n{MOCK_API_KEY}\r\n"));
+    let (url, server) = mock_cloud(vec![("200 OK", r#"{"versionNumber":57}"#.into())]);
+    let result = parsed(
+        cloud_command(&f, &url)
+            .env("WRONG_KEY", "ignored")
+            .args([
+                "publish",
+                "--saved",
+                "--restart-servers",
+                "--api-key-env",
+                "WRONG_KEY",
+                "--key-file",
+            ])
+            .arg(&key_file)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["restarted_servers"], false);
+    assert_eq!(result["version_type"], "Saved");
+    assert_upload(
+        &server.join().unwrap()[0],
+        "Saved",
+        "application/octet-stream",
+        MOCK_API_KEY,
+    );
+    for (file, content_type) in [
+        ("prebuilt.rbxl", "application/octet-stream"),
+        ("prebuilt.rbxlx", "application/xml"),
+    ] {
+        f.run(&["build", "-o", file]);
+        let (url, server) = mock_cloud(vec![
+            ("200 OK", r#"{"versionNumber":58}"#.into()),
+            ("204 No Content", String::new()),
+        ]);
+        let result = parsed(
+            cloud_command(&f, &url)
+                .env("CUSTOM_KEY", MOCK_API_KEY)
+                .env("ROBLOX_OPEN_CLOUD_API_KEY", "ignored")
+                .args([
+                    "publish",
+                    file,
+                    "--place-id",
+                    "12",
+                    "--universe-id",
+                    "34",
+                    "--restart-servers",
+                    "--api-key-env",
+                    "CUSTOM_KEY",
+                ])
+                .output()
+                .unwrap(),
+        );
+        let requests = server.join().unwrap();
+        assert_upload(&requests[0], "Published", content_type, MOCK_API_KEY);
+        assert_eq!(requests[0].body, fs::read(f.root.join(file)).unwrap());
+        assert_eq!(
+            requests[1].line,
+            "POST /cloud/v2/universes/34:restartServers HTTP/1.1"
+        );
+        assert_eq!(requests[1].headers["x-api-key"], MOCK_API_KEY);
+        assert_eq!(requests[1].headers["content-type"], "application/json");
+        assert_eq!(requests[1].body, b"{}");
+        assert_eq!(result["instances"], 1);
+        assert_eq!(result["restarted_servers"], true);
+    }
+}
+
+#[test]
+fn publish_http_error_reports_status_and_redacts_an_echoed_key() {
+    let f = Fixture::new();
+    f.write(
+        "default.project.json",
+        r#"{"placeId":12,"universeId":34,"tree":{}}"#,
+    );
+    let message = format!("Key {MOCK_API_KEY} lacks permission {}", "x".repeat(2000));
+    let (url, server) = mock_cloud(vec![(
+        "403 Forbidden",
+        json!({"errors":[{"message":message}]}).to_string(),
+    )]);
+    let output = cloud_command(&f, &url)
+        .env("STUD_API_KEY", MOCK_API_KEY)
+        .arg("publish")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(MOCK_API_KEY));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(MOCK_API_KEY));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("HTTP 403: Key [redacted] lacks permission"),
+        "{error}"
+    );
+    assert!(error.len() < 600);
+    assert_upload(
+        &server.join().unwrap()[0],
+        "Published",
+        "application/octet-stream",
+        MOCK_API_KEY,
+    );
+}
+
+#[test]
+fn publish_matches_the_project_to_a_studio_with_a_place_id() {
+    let f = Fixture::new();
+    f.write(
+        "default.project.json",
+        r#"{"name":"Test Place","universeId":34,"tree":{"Workspace":{}}}"#,
+    );
+    f.run(&["build", "-o", "Test Place.rbxl"]);
+    let (url, server) = mock_cloud(vec![("200 OK", r#"{"versionNumber":59}"#.into()); 2]);
+    for args in [
+        &["publish"][..],
+        &["publish", "Test Place.rbxl", "--universe-id", "34"],
+    ] {
+        let result = parsed(
+            cloud_command(&f, &url)
+                .env("STUD_MCP_BIN", env!("CARGO_BIN_EXE_stud-mock"))
+                .env("STUD_MOCK_SCENARIO", "publish")
+                .env("ROBLOX_API_KEY", MOCK_API_KEY)
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(result["place_id"], 12);
+    }
+    assert_eq!(tool(&f.audit(), "list_roblox_studios").len(), 2);
+    for request in server.join().unwrap() {
+        assert_upload(
+            &request,
+            "Published",
+            "application/octet-stream",
+            MOCK_API_KEY,
+        );
+    }
+}
+
+#[test]
+fn publish_discovers_repo_keys_and_matches_home_key_slugs() {
+    let f = Fixture::new();
+    f.write(
+        "repo/maps/game.project.json",
+        r#"{"name":"AmongUsPreview","placeId":12,"universeId":34,"tree":{}}"#,
+    );
+    f.write("home/.roblox_differentgame_opencloud_key.txt", "unrelated");
+    f.write("home/.roblox_us_opencloud_key.txt", "short slug");
+    let target = "repo/maps/game.project.json";
+    let (url, server) = mock_cloud(vec![("200 OK", r#"{"versionNumber":60}"#.into())]);
+    let output = cloud_command(&f, &url)
+        .args(["publish", target])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("key not found"));
+
+    f.write("home/.roblox_AMONGUS_opencloud_key.txt", MOCK_API_KEY);
+    parsed(
+        cloud_command(&f, &url)
+            .args(["publish", target])
+            .output()
+            .unwrap(),
+    );
+    assert_upload(
+        &server.join().unwrap()[0],
+        "Published",
+        "application/octet-stream",
+        MOCK_API_KEY,
+    );
+
+    fs::create_dir(f.root.join("repo/.git")).unwrap();
+    f.write("repo/.stud-key", "repo-key\n");
+    let (url, server) = mock_cloud(vec![("200 OK", r#"{"versionNumber":61}"#.into())]);
+    parsed(
+        cloud_command(&f, &url)
+            .args(["publish", target])
+            .output()
+            .unwrap(),
+    );
+    assert_upload(
+        &server.join().unwrap()[0],
+        "Published",
+        "application/octet-stream",
+        "repo-key",
+    );
 }
 
 #[test]
@@ -298,11 +992,11 @@ fn large_projects_are_bounded_by_bytes_and_instance_count() {
     assert_eq!(f.run(&["sync"])["added"], 1502);
     let audit = f.audit();
     let writes = tool(&audit, "execute_luau");
-    assert!(writes.len() > 25);
+    assert!(writes.len() > 15);
     for call in writes.iter().skip(1) {
         let code = call["params"]["arguments"]["code"].as_str().unwrap();
         assert!(code.len() <= sync::MAX_CODE);
-        assert!(code.matches("do local n=ensure(").count() <= 60);
+        assert!(code.matches("do local n=ensure(").count() <= sync::MAX_INSTANCES);
         assert!(code.contains("count%60==0 then task.wait()"));
     }
 }
@@ -509,12 +1203,12 @@ fn stage_hashes_detaches_hardlinks_cleans_and_rejects_traversal() {
 fn generated_luau_parses_for_properties_prune_hot_and_large_source() {
     let f = Fixture::new();
     f.project();
-    // Include UTF-8, control bytes, quotes and backslashes in a source which
-    // exceeds the transport limit, then check every emitted Luau program.
-    f.write(
-        "src/huge.luau",
-        &format!("return [==[{}]==]", "λ\n\"\\\u{1}".repeat(50000)),
-    );
+    // Keep raw Source below the engine limit while quoting exceeds the transport
+    // limit, exercising StringValue staging and every emitted Luau program.
+    let source = format!("return [==[{}]==]", "λ\n\"\\\u{1}".repeat(33000));
+    assert!(source.len() < 200_000);
+    assert!(project::quote(&source).len() > sync::MAX_CODE);
+    f.write("src/huge.luau", &source);
     let p = project::load(&f.root).unwrap();
     let mut code = vec![sync::fingerprint_code(&p).unwrap()];
     for hot in [false, true] {
@@ -524,7 +1218,10 @@ fn generated_luau_parses_for_properties_prune_hot_and_large_source() {
             hot,
         )
         .unwrap();
-        assert!(batches.len() > 2);
+        assert!(batches.len() > 1);
+        assert!(batches
+            .iter()
+            .any(|s| s.contains("Instance.new('StringValue')")));
         assert!(batches.iter().all(|s| s.len() <= sync::MAX_CODE));
         code.extend(batches);
     }
@@ -538,25 +1235,75 @@ fn generated_luau_parses_for_properties_prune_hot_and_large_source() {
 }
 
 #[test]
+fn source_engine_limit_is_checked_in_bytes_before_any_writes() {
+    let f = Fixture::new();
+    f.project();
+    // Multibyte text verifies this is a byte limit, including the exact boundary.
+    for source in ["λ".repeat(100_000), "x".repeat(200_001)] {
+        f.write("src/huge.luau", &source);
+        let p = project::load(&f.root).unwrap();
+        for hot in [false, true] {
+            let error = sync::batches(&p.nodes, &[], hot).unwrap_err().to_string();
+            assert!(error.contains("ReplicatedStorage.App.huge"));
+            assert!(error.contains(&format!("{} bytes", source.len())));
+            assert!(error.contains("200,000"));
+        }
+        let before = f.audit().len();
+        let output = f.command("").args(["sync", "--force"]).output().unwrap();
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains("ReplicatedStorage.App.huge"));
+        let audit = f.audit();
+        let calls = tool(&audit[before..], "execute_luau");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["params"]["arguments"]["code"]
+            .as_str()
+            .unwrap()
+            .contains("-- stud:fingerprint"));
+    }
+    f.write("src/huge.luau", &"x".repeat(199_999));
+    let p = project::load(&f.root).unwrap();
+    assert!(sync::batches(&p.nodes, &[], false).is_ok());
+}
+
+#[test]
 fn fnv_matches_luau_split_multiply_for_utf8_and_overflow() {
-    for bytes in [
-        Vec::new(),
+    let split_mul = |h: u32, v: u32| -> u32 {
+        let x = h ^ v;
+        let low = x & 65535;
+        let high = x >> 16;
+        let product = u64::from(low) * 403 + u64::from((low * 256 + high * 403).wrapping_shl(16));
+        (product & 4294967295) as u32
+    };
+    let mut cases: Vec<Vec<u8>> = (0..=9usize)
+        .map(|n| {
+            (0u8..n as u8)
+                .map(|i| i.wrapping_mul(37).wrapping_add(1))
+                .collect()
+        })
+        .collect();
+    cases.extend([
         b"hello".to_vec(),
         "λ🧱".as_bytes().to_vec(),
         (0..=255).cycle().take(100000).collect::<Vec<u8>>(),
-    ] {
+    ]);
+    for bytes in cases {
         let mut hash = 2166136261u32;
-        for b in &bytes {
-            hash ^= u32::from(*b);
-            let low = hash & 65535;
-            let high = hash >> 16;
-            let product =
-                u64::from(low) * 403 + u64::from((low * 256 + high * 403).wrapping_shl(16));
-            hash = (product & 4294967295) as u32;
+        let mut chunks = bytes.chunks_exact(4);
+        for chunk in &mut chunks {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            hash = split_mul(hash, word);
+        }
+        for &b in chunks.remainder() {
+            hash = split_mul(hash, u32::from(b));
         }
         assert_eq!(hash, project::fnv(&bytes));
     }
-    assert_eq!(project::fnv(b"hello"), 0x4f9f2cab);
+    assert_eq!(project::fnv(&[]), 2166136261u32);
+    assert_ne!(project::fnv(b"hello"), project::fnv(b"hell"));
 }
 
 #[test]

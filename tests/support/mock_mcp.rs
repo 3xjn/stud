@@ -26,6 +26,7 @@ fn serve() -> stud::Result<()> {
     let mut playing = scenario == "play";
     let mut initialized = false;
     let mut notified = false;
+    let mut chunked: Option<(String, String)> = None;
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
         writeln!(
@@ -66,6 +67,10 @@ fn serve() -> stud::Result<()> {
                     assert_eq!(args["studio_id"], "mock-studio");
                 }
                 match name {
+                    "list_roblox_studios" if scenario == "publish" => text(json!({"studios":[
+                        {"id":"other-studio","name":"Another Place","placeId":99},
+                        {"id":"mock-studio","name":"Test Place","placeId":12}
+                    ]})),
                     "list_roblox_studios" => text(
                         json!({"studios":[{"id":"mock-studio","name":"test-place","mode":if playing{"Play"}else{"Edit"},"file":"test-place.rbxl"}]}),
                     ),
@@ -84,18 +89,72 @@ fn serve() -> stud::Result<()> {
                         let code = args["code"].as_str().unwrap();
                         assert!(["Edit", "Client", "Server"]
                             .contains(&args["datamodel_type"].as_str().unwrap()));
-                        if code.contains("-- stud:fingerprint") {
+                        if code.contains("-- stud:fingerprint-cleanup") {
+                            assert!(chunked.take().is_some());
+                            text(json!(true))
+                        } else if code.contains("-- stud:fingerprint-chunk") {
+                            let (token, encoded) =
+                                chunked.as_ref().expect("snapshot must be staged");
+                            assert!(code.contains(&format!("_G[\"{token}\"]")));
+                            let range = code
+                                .split("string.sub(assert(")
+                                .nth(1)
+                                .unwrap()
+                                .split("),")
+                                .nth(1)
+                                .unwrap()
+                                .split(')')
+                                .next()
+                                .unwrap();
+                            let (start, end) = range.split_once(',').unwrap();
+                            let start = start.parse::<usize>().unwrap();
+                            let end = end.parse::<usize>().unwrap();
+                            assert_eq!((start - 1) % 80000, 0);
+                            assert_eq!(end, (start - 1 + 80000).min(encoded.len()));
+                            if scenario == "chunk-error" {
+                                json!({"isError":true,"content":[{"type":"text","text":"chunk fetch failed"}]})
+                            } else {
+                                let response = text(
+                                    json!({"output":json!({"chunk": &encoded[start-1..end]}).to_string()}),
+                                );
+                                if end == encoded.len() {
+                                    assert!(code.contains(&format!("_G[\"{token}\"]=nil")));
+                                    chunked = None;
+                                }
+                                response
+                            }
+                        } else if code.contains("-- stud:fingerprint") {
                             let snapshot = fs::read_to_string(root.join("snapshot.json"))
                                 .ok()
                                 .map(|s| serde_json::from_str::<Value>(&s).unwrap())
                                 .unwrap_or(json!({"fingerprints":{},"properties":{},"paths":{}}));
-                            text(snapshot)
+                            if scenario.starts_with("chunk") {
+                                let encoded = snapshot.to_string();
+                                assert!(encoded.len() > 100000);
+                                assert!(code.contains("if #encoded<=80000 then return encoded end"));
+                                let token = code
+                                    .split("_G[\"")
+                                    .nth(1)
+                                    .unwrap()
+                                    .split('"')
+                                    .next()
+                                    .unwrap()
+                                    .to_owned();
+                                assert!(token.starts_with("__stud_fp_"));
+                                let response = text(
+                                    json!({"result":{"returns":json!({"__stud_chunked":token,"len":encoded.len(),"chunk":&encoded[..80000]}).to_string()}}),
+                                );
+                                chunked = Some((token, encoded));
+                                response
+                            } else {
+                                text(snapshot)
+                            }
                         } else if code.contains("-- stud:apply") || code.contains("-- stud:hot") {
                             assert!(code.len() <= stud::sync::MAX_CODE);
                             let count = code.matches("do local n=ensure(").count()
                                 + code.matches("\nhot(").count()
                                 + code.matches(";tick() end").count();
-                            assert!(count <= 60);
+                            assert!(count <= stud::sync::MAX_INSTANCES);
                             text(
                                 json!({"ok":true,"updated":if code.contains("-- stud:hot"){count}else{0},"missing":0}),
                             )

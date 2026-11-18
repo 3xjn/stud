@@ -1,11 +1,8 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Parser, Debug)]
-#[command(
-    version,
-    about = "Sync, stage, and inspect projects directly in Roblox Studio"
-)]
+#[command(version, about = "Sync, build, and publish Roblox projects")]
 pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
@@ -33,6 +30,15 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Build a local Roblox place without Studio.
+    Build {
+        target: Option<PathBuf>,
+        /// Output place file ending in .rbxl or .rbxlx.
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+    /// Publish a project or prebuilt place via Roblox Open Cloud.
+    Publish(PublishArgs),
     /// Stage local assets as rbxasset://<namespace>/... .
     Stage {
         source: PathBuf,
@@ -78,6 +84,30 @@ pub enum Command {
         #[arg(long)]
         notes: Option<String>,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct PublishArgs {
+    /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
+    pub target: Option<PathBuf>,
+    /// Destination place ID. Defaults to project metadata or a connected Studio.
+    #[arg(long)]
+    pub place_id: Option<u64>,
+    /// Destination universe ID. Defaults to project metadata or an Open Cloud lookup.
+    #[arg(long)]
+    pub universe_id: Option<u64>,
+    /// Upload a saved version without making it live.
+    #[arg(long)]
+    pub saved: bool,
+    /// Environment variable containing the Open Cloud key.
+    #[arg(long)]
+    pub api_key_env: Option<String>,
+    /// File containing the Open Cloud key.
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+    /// Restart active servers after a live publish.
+    #[arg(long)]
+    pub restart_servers: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]

@@ -3,7 +3,7 @@ name = "stud"
 version = "0.1.0"
 edition = "2021"
 default-run = "stud"
-description = "Sync, stage, and inspect projects directly in Roblox Studio"
+description = "Sync, build, and publish Roblox projects"
 
 [dependencies]
 base64 = "0.22"
@@ -11,9 +11,15 @@ clap = { version = "4.5", features = ["derive"] }
 png = "0.17"
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
+rbx_binary = "3"
+rbx_dom_weak = "4.2"
+rbx_reflection = "7"
+rbx_reflection_database = "3"
+rbx_xml = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+ureq = "3"
 
 [dev-dependencies]
 full_moon = { version = "2", features = ["roblox"] }

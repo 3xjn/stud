@@ -13,6 +13,8 @@ pub struct Node {
     pub class: String,
     pub source: Option<String>,
     pub properties: BTreeMap<String, Value>,
+    pub serialized_enums: BTreeMap<String, u32>,
+    pub attributes: BTreeMap<String, Value>,
     pub ignore: bool,
 }
 impl Node {
@@ -28,12 +30,23 @@ impl Node {
 pub struct Project {
     pub nodes: Vec<Node>,
     pub roots: Vec<Vec<String>>,
+    pub directory: PathBuf,
+    pub name: Option<String>,
+    pub place_id: Option<u64>,
+    pub universe_id: Option<u64>,
 }
 
 pub fn fnv(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(2166136261u32, |h, b| {
-        (h ^ u32::from(*b)).wrapping_mul(16777619)
-    })
+    let mut h = 2166136261u32;
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        h = (h ^ w).wrapping_mul(16777619);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ u32::from(b)).wrapping_mul(16777619);
+    }
+    h
 }
 pub fn path_key(path: &[String]) -> String {
     path.iter()
@@ -108,6 +121,7 @@ pub fn property(name: &str, value: &Value) -> Result<String> {
         "Technology" => Some("Technology"),
         "Material" => Some("Material"),
         "ScreenInsets" => Some("ScreenInsets"),
+        "AlphaMode" => Some("AlphaMode"),
         _ => None,
     };
     if let (Some(kind), Some(item)) = (kind, value.as_str()) {
@@ -184,9 +198,13 @@ pub fn load(target: &Path) -> Result<Project> {
         target.to_path_buf()
     };
     let mut nodes = Vec::new();
+    let mut name = None;
+    let mut place_id = None;
+    let mut universe_id = None;
+    let directory;
     if selected.is_dir() {
-        let name = selected
-            .canonicalize()?
+        directory = selected.canonicalize()?;
+        let folder_name = directory
             .file_name()
             .ok_or("directory has no name")?
             .to_string_lossy()
@@ -196,13 +214,16 @@ pub fn load(target: &Path) -> Result<Project> {
             class: "ReplicatedStorage".into(),
             source: None,
             properties: BTreeMap::new(),
+            serialized_enums: BTreeMap::new(),
+            attributes: BTreeMap::new(),
             ignore: true,
         });
         scan(
             &selected,
-            vec!["ReplicatedStorage".into(), name],
+            vec!["ReplicatedStorage".into(), folder_name],
             &mut nodes,
             &mut BTreeSet::new(),
+            &[],
         )?;
     } else {
         if !selected
@@ -217,12 +238,42 @@ pub fn load(target: &Path) -> Result<Project> {
         }
         let value = read_json(&selected)?;
         let tree = value.get("tree").ok_or("project file is missing tree")?;
+        let selected = selected.canonicalize()?;
+        let base = selected.parent().ok_or("project file has no parent")?;
+        directory = base.to_path_buf();
+        name = value.get("name").and_then(Value::as_str).map(str::to_owned);
+        place_id = positive_id(&value["placeId"]).or_else(|| {
+            let [id] = value["servePlaceIds"].as_array()?.as_slice() else {
+                return None;
+            };
+            positive_id(id)
+        });
+        universe_id = positive_id(&value["universeId"]).or_else(|| positive_id(&value["gameId"]));
+        let ignores = value
+            .get("globIgnorePaths")
+            .map(|patterns| {
+                patterns
+                    .as_array()
+                    .ok_or("globIgnorePaths must be an array")?
+                    .iter()
+                    .map(|p| {
+                        Ok(Glob::new(
+                            base,
+                            p.as_str()
+                                .ok_or("globIgnorePaths entries must be strings")?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         walk_tree(
             tree,
             Vec::new(),
-            selected.parent().unwrap_or(Path::new(".")),
+            base,
             &mut nodes,
             &mut BTreeSet::new(),
+            &ignores,
         )?;
     }
     // Parents always precede children, regardless of project key order.
@@ -257,7 +308,18 @@ pub fn load(target: &Path) -> Result<Project> {
         .filter(|n| n.path.len() == 1)
         .map(|n| n.path.clone())
         .collect();
-    Ok(Project { nodes, roots })
+    Ok(Project {
+        nodes,
+        roots,
+        directory,
+        name,
+        place_id,
+        universe_id,
+    })
+}
+
+fn positive_id(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&id| id > 0)
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -265,18 +327,101 @@ fn read_json(path: &Path) -> Result<Value> {
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("{}: {e}", path.display()).into())
 }
+
+// Resolve dot segments lexically: ignored paths need not exist or be readable.
+fn normalized(path: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for part in path.replace('\\', "/").split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part.to_owned()),
+        }
+    }
+    parts
+}
+
+struct Glob(Vec<String>);
+impl Glob {
+    fn new(base: &Path, pattern: &str) -> Self {
+        let pattern = pattern.replace('\\', "/");
+        let path =
+            if pattern == "**" || pattern.starts_with("**/") || Path::new(&pattern).is_absolute() {
+                pattern
+            } else {
+                format!("{}/{pattern}", base.display())
+            };
+        Self(normalized(&path))
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        let parts = normalized(&path.to_string_lossy());
+        // Dynamic programming keeps multiple ** segments from exponential backtracking.
+        let mut matched = vec![false; parts.len() + 1];
+        matched[0] = true;
+        for segment in &self.0 {
+            let mut next = vec![false; parts.len() + 1];
+            if segment == "**" {
+                next[0] = matched[0];
+                for i in 1..=parts.len() {
+                    next[i] = matched[i] || next[i - 1];
+                }
+            } else {
+                for i in 0..parts.len() {
+                    next[i + 1] = matched[i] && segment_matches(segment, &parts[i]);
+                }
+            }
+            matched = next;
+        }
+        matched[parts.len()]
+    }
+}
+
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    let text = text.as_bytes();
+    let mut matched = vec![false; text.len() + 1];
+    matched[0] = true;
+    for byte in pattern.bytes() {
+        let mut next = vec![false; text.len() + 1];
+        if byte == b'*' {
+            next[0] = matched[0];
+            for i in 1..=text.len() {
+                next[i] = matched[i] || next[i - 1];
+            }
+        } else {
+            for i in 0..text.len() {
+                next[i + 1] = matched[i] && byte == text[i];
+            }
+        }
+        matched = next;
+    }
+    matched[text.len()]
+}
+
+fn ignored(path: &Path, ignores: &[Glob]) -> bool {
+    ignores.iter().any(|glob| glob.matches(path))
+}
 fn walk_tree(
     tree: &Value,
     path: Vec<String>,
     base: &Path,
     nodes: &mut Vec<Node>,
     active: &mut BTreeSet<PathBuf>,
+    ignores: &[Glob],
 ) -> Result<()> {
     let object = tree.as_object().ok_or("project nodes must be objects")?;
     let before = nodes.len();
+    let mut scanned_children = false;
     if let Some(value) = object.get("$path") {
         let relative = value.as_str().ok_or("$path must be a string")?;
-        scan(&base.join(relative), path.clone(), nodes, active)?;
+        let source = base.join(relative.replace('\\', "/"));
+        if ignored(&source, ignores) {
+            return Ok(());
+        }
+        scanned_children = source.is_dir();
+        scan(&source, path.clone(), nodes, active, ignores)?;
     }
     if nodes.len() == before {
         let class = object
@@ -284,12 +429,17 @@ fn walk_tree(
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| default_class(&path));
-        if !path.is_empty() || object.contains_key("$properties") {
+        if !path.is_empty()
+            || object.contains_key("$properties")
+            || object.contains_key("$attributes")
+        {
             nodes.push(Node {
                 path: path.clone(),
                 class,
                 source: None,
                 properties: BTreeMap::new(),
+                serialized_enums: BTreeMap::new(),
+                attributes: BTreeMap::new(),
                 ignore: false,
             });
         }
@@ -306,12 +456,14 @@ fn walk_tree(
         let mut child_path = path.clone();
         child_path.push(name.clone());
         // Explicit project children override filesystem children at that path.
-        nodes.retain(|n| !n.path.starts_with(&child_path));
-        walk_tree(child, child_path, base, nodes, active)?;
+        if scanned_children {
+            nodes.retain(|n| !n.path.starts_with(&child_path));
+        }
+        walk_tree(child, child_path, base, nodes, active, ignores)?;
     }
     Ok(())
 }
-fn singleton_class(path: &[String]) -> Option<&'static str> {
+pub fn singleton_class(path: &[String]) -> Option<&'static str> {
     if path.len() == 2 && path[0] == "StarterPlayer" {
         match path[1].as_str() {
             "StarterPlayerScripts" => Some("StarterPlayerScripts"),
@@ -340,7 +492,25 @@ fn apply_meta(node: &mut Node, object: &Map<String, Value>, prefix: &str) -> Res
             .as_object()
             .ok_or("properties must be an object")?
         {
+            if value.as_object().is_some_and(|o| {
+                o.len() == 1 && o.get("Enum").is_some_and(|v| v.is_i64() || v.is_u64())
+            }) {
+                if let Some(number) = value["Enum"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    node.properties.remove(name);
+                    node.serialized_enums.insert(name.clone(), number);
+                }
+                continue;
+            }
+            node.serialized_enums.remove(name);
             node.properties.insert(name.clone(), value.clone());
+        }
+    }
+    if let Some(attributes) = object.get(&format!("{prefix}attributes")) {
+        for (name, value) in attributes
+            .as_object()
+            .ok_or("attributes must be an object")?
+        {
+            node.attributes.insert(name.clone(), value.clone());
         }
     }
     if let Some(ignore) = object.get(&format!("{prefix}ignoreUnknownInstances")) {
@@ -370,14 +540,18 @@ fn scan(
     instance_path: Vec<String>,
     nodes: &mut Vec<Node>,
     active: &mut BTreeSet<PathBuf>,
+    ignores: &[Glob],
 ) -> Result<()> {
+    if ignored(path, ignores) {
+        return Ok(());
+    }
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if !active.insert(canonical.clone()) {
         return Err(format!("filesystem cycle: {}", path.display()).into());
     }
-    let result = scan_inner(path, instance_path, nodes, active);
+    let result = scan_inner(path, instance_path, nodes, active, ignores);
     active.remove(&canonical);
     result
 }
@@ -386,11 +560,13 @@ fn scan_inner(
     instance_path: Vec<String>,
     nodes: &mut Vec<Node>,
     active: &mut BTreeSet<PathBuf>,
+    ignores: &[Glob],
 ) -> Result<()> {
     if path.is_dir() {
         let mut entries = fs::read_dir(path)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
+        entries.retain(|p| !ignored(p, ignores));
         entries.sort();
         let inits = entries
             .iter()
@@ -408,6 +584,8 @@ fn scan_inner(
             class: "Folder".into(),
             source: None,
             properties: BTreeMap::new(),
+            serialized_enums: BTreeMap::new(),
+            attributes: BTreeMap::new(),
             ignore: false,
         };
         if let Some(init) = inits.first() {
@@ -418,7 +596,7 @@ fn scan_inner(
             node.source = Some(fs::read_to_string(init)?);
         }
         let meta = path.join("init.meta.json");
-        if meta.is_file() {
+        if !ignored(&meta, ignores) && meta.is_file() {
             apply_meta(
                 &mut node,
                 read_json(&meta)?
@@ -452,7 +630,7 @@ fn scan_inner(
             if let Some(name) = name {
                 let mut next = instance_path.clone();
                 next.push(name);
-                scan(child, next, nodes, active)?;
+                scan(child, next, nodes, active, ignores)?;
             }
         }
     } else {
@@ -465,6 +643,8 @@ fn scan_inner(
             class: "ModuleScript".into(),
             source: None,
             properties: BTreeMap::new(),
+            serialized_enums: BTreeMap::new(),
+            attributes: BTreeMap::new(),
             ignore: false,
         };
         if let Some((_, class)) = script_kind(&name) {
@@ -489,7 +669,7 @@ fn scan_inner(
             .map(|(s, _)| s.to_owned())
             .unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
         let meta = path.with_file_name(format!("{stem}.meta.json"));
-        if meta.is_file() {
+        if !ignored(&meta, ignores) && meta.is_file() {
             apply_meta(
                 &mut node,
                 read_json(&meta)?
@@ -523,6 +703,8 @@ fn model(value: &Value, path: Vec<String>, nodes: &mut Vec<Node>) -> Result<()> 
         class: "Folder".into(),
         source: None,
         properties: BTreeMap::new(),
+        serialized_enums: BTreeMap::new(),
+        attributes: BTreeMap::new(),
         ignore: false,
     };
     apply_meta(&mut node, object, "")?;

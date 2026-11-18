@@ -11,17 +11,29 @@ use std::{
 };
 
 pub const MAX_CODE: usize = 200 * 1024;
-pub const MAX_INSTANCES: usize = 60;
+pub const MAX_INSTANCES: usize = 400;
+const SNAPSHOT_CHUNK: usize = 80000;
 
 // Split the FNV multiply into 16-bit operations: double precision cannot exactly
 // represent a full uint32 * 16777619 product. This matches Rust's wrapping u32.
 const HELPERS: &str = r#"--!optimize 2
 local H=game:GetService('HttpService')
 local function hash(s)
+ local n=#s
+ if n==0 then return 2166136261 end
+ local b=buffer.fromstring(s)
  local h=2166136261
- for i=1,#s do
-  h=bit32.bxor(h,string.byte(s,i))
+ local l=n-(n%4)
+ local i=0
+ while i<l do
+  h=bit32.bxor(h,buffer.readu32(b,i))
   h=bit32.band(bit32.band(h,65535)*403 + bit32.lshift(bit32.band(h,65535)*256 + bit32.rshift(h,16)*403,16),4294967295)
+  i+=4
+ end
+ while i<n do
+  h=bit32.bxor(h,buffer.readu8(b,i))
+  h=bit32.band(bit32.band(h,65535)*403 + bit32.lshift(bit32.band(h,65535)*256 + bit32.rshift(h,16)*403,16),4294967295)
+  i+=1
  end
  return h
 end
@@ -60,7 +72,9 @@ pub fn fingerprint_code(project: &Project) -> Result<String> {
     code.push_str("local roots=");
     code.push_str(&project::literal(&json!(project.roots))?);
     code.push_str(r#"
+local walked=0
 local function walk(n,p)
+ walked+=1;if walked%500==0 then task.wait() end
  local k=key(p);out.fingerprints[k]=fp(n);out.paths[k]=p
  for _,child in n:GetChildren() do local q=table.clone(p);table.insert(q,child.Name);walk(child,q) end
 end
@@ -71,7 +85,7 @@ for _,p in roots do local n=find(p);if n then walk(n,p) end end
         if node.path.is_empty() {
             code.push_str("out.fingerprints['']=fp(game);out.paths['']={}\n");
         }
-        if node.properties.is_empty() {
+        if node.properties.is_empty() && node.attributes.is_empty() {
             continue;
         }
         let path = project::literal(&json!(node.path))?;
@@ -79,12 +93,22 @@ for _,p in roots do local n=find(p);if n then walk(n,p) end end
         for (name, value) in &node.properties {
             code.push_str(&format!("if ok then local success,equal=pcall(function() return n[{}]=={} end);ok=success and equal end\n",project::quote(name),project::property(name,value)?));
         }
+        for (name, value) in &node.attributes {
+            code.push_str(&format!("if ok then local success,equal=pcall(function() return n:GetAttribute({})=={} end);ok=success and equal end\n", project::quote(name), project::literal(value)?));
+        }
         code.push_str(&format!(
             "out.properties[{}]=ok end\n",
             project::quote(&node.key())
         ));
     }
-    code.push_str("return H:JSONEncode(out)");
+    let token = project::quote(&format!(
+        "__stud_fp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    code.push_str(&format!("local encoded=H:JSONEncode(out);if #encoded<={SNAPSHOT_CHUNK} then return encoded end;_G[{token}]=encoded;return H:JSONEncode({{__stud_chunked={token},len=#encoded,chunk=string.sub(encoded,1,{SNAPSHOT_CHUNK})}})"));
     if code.len() > MAX_CODE {
         return Err(
             "fingerprint request exceeds 200 KiB; split the project into smaller roots".into(),
@@ -93,24 +117,88 @@ for _,p in roots do local n=find(p);if n then walk(n,p) end end
     Ok(code)
 }
 
+fn unwrap_execution(mut value: Value) -> Value {
+    // MCP versions may wrap an execute result in result/returns/output.
+    for _ in 0..16 {
+        if let Some(s) = value.as_str() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                value = parsed;
+                continue;
+            }
+        }
+        if let Some(inner) = ["result", "returns", "output"]
+            .iter()
+            .find_map(|name| value.get(name))
+        {
+            value = inner.clone();
+            continue;
+        }
+        break;
+    }
+    value
+}
+
 fn decode_snapshot(value: Value) -> Result<Value> {
+    let value = unwrap_execution(value);
     if value.get("fingerprints").is_some() {
         return Ok(value);
     }
-    // MCP versions may wrap an execute result in result/returns/output.
-    for name in ["result", "returns", "output"] {
-        if let Some(inner) = value.get(name) {
-            let parsed = if let Some(s) = inner.as_str() {
-                serde_json::from_str(s).unwrap_or(inner.clone())
-            } else {
-                inner.clone()
-            };
-            if parsed.get("fingerprints").is_some() {
-                return Ok(parsed);
-            }
-        }
-    }
     Err(format!("unexpected Studio fingerprint response: {value}").into())
+}
+
+fn read_snapshot(client: &mut Client, studio: &str, initial: Value) -> Result<Value> {
+    let initial = unwrap_execution(initial);
+    let Some(token) = initial.get("__stud_chunked") else {
+        return decode_snapshot(initial);
+    };
+    let token = project::quote(token.as_str().ok_or("invalid fingerprint chunk token")?);
+    let result = (|| -> Result<Value> {
+        let len = initial
+            .get("len")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("invalid fingerprint length")?;
+        let first = initial
+            .get("chunk")
+            .and_then(Value::as_str)
+            .ok_or("missing fingerprint chunk")?;
+        let mut bytes = first.as_bytes().to_vec();
+        if bytes.len() != SNAPSHOT_CHUNK || len <= SNAPSHOT_CHUNK {
+            return Err("invalid initial fingerprint chunk length".into());
+        }
+        for offset in (SNAPSHOT_CHUNK..len).step_by(SNAPSHOT_CHUNK) {
+            let end = offset.saturating_add(SNAPSHOT_CHUNK).min(len);
+            let clear = if end == len {
+                format!(";_G[{token}]=nil")
+            } else {
+                String::new()
+            };
+            let code = format!("-- stud:fingerprint-chunk\nlocal chunk=string.sub(assert(_G[{token}]),{},{end}){clear};return H:JSONEncode({{chunk=chunk}})", offset + 1);
+            let response = unwrap_execution(client.execute(
+                studio,
+                "Edit",
+                &format!("local H=game:GetService('HttpService')\n{code}"),
+            )?);
+            let chunk = response
+                .get("chunk")
+                .and_then(Value::as_str)
+                .ok_or("missing fingerprint chunk")?;
+            if chunk.len() != end - offset {
+                return Err("invalid fingerprint chunk length".into());
+            }
+            bytes.extend_from_slice(chunk.as_bytes());
+        }
+        decode_snapshot(serde_json::from_slice(&bytes)?)
+    })();
+    if result.is_err() {
+        // Best effort after a transport failure, while preserving the original error.
+        let _ = client.execute(
+            studio,
+            "Edit",
+            &format!("-- stud:fingerprint-cleanup\n_G[{token}]=nil"),
+        );
+    }
+    result
 }
 
 pub fn sync(
@@ -123,7 +211,8 @@ pub fn sync(
     force: bool,
 ) -> Result<Summary> {
     let start = Instant::now();
-    let snapshot = decode_snapshot(client.execute(studio, "Edit", &fingerprint_code(project)?)?)?;
+    let initial = client.execute(studio, "Edit", &fingerprint_code(project)?)?;
+    let snapshot = read_snapshot(client, studio, initial)?;
     let fingerprints = snapshot.get("fingerprints").and_then(Value::as_object);
     let props = snapshot.get("properties");
     let mut summary = Summary {
@@ -138,7 +227,7 @@ pub fn sync(
             .and_then(Value::as_str);
         let exists = old.is_some();
         let same = old == Some(node.fingerprint().as_str())
-            && (node.properties.is_empty()
+            && ((node.properties.is_empty() && node.attributes.is_empty())
                 || props.and_then(|p| p.get(&key)).and_then(Value::as_bool) == Some(true));
         if force || !same {
             if exists {
@@ -162,7 +251,7 @@ pub fn sync(
         if let Some(paths) = snapshot.get("paths").and_then(Value::as_object) {
             for path in paths.values() {
                 let path: Vec<String> = serde_json::from_value(path.clone())?;
-                if owned.contains(&path) {
+                if owned.contains(&path) || path.len() <= 1 || project::singleton_class(&path).is_some() {
                     continue;
                 }
                 let parent = project
@@ -268,6 +357,16 @@ end
 "#;
 
 pub fn batches(nodes: &[Node], removals: &[Vec<String>], hot: bool) -> Result<Vec<String>> {
+    for node in nodes {
+        if let Some(source) = &node.source {
+            if source.len() >= 200_000 {
+                return Err(format!(
+                    "{}: Source is {} bytes; Roblox Studio requires LuaSourceContainer.Source to be less than 200,000 bytes",
+                    node.key(), source.len()
+                ).into());
+            }
+        }
+    }
     let prefix = format!("{HELPERS}{}", if hot { HOT_HELPERS } else { WRITE_HELPERS });
     let suffix = if hot {
         "return H:JSONEncode({ok=true,updated=updated,missing=missing})"
@@ -339,6 +438,13 @@ pub fn batches(nodes: &[Node], removals: &[Vec<String>], hot: bool) -> Result<Ve
                 "n[{}]={}\n",
                 project::quote(name),
                 project::property(name, value)?
+            ));
+        }
+        for (name, value) in &node.attributes {
+            operation.push_str(&format!(
+                "n:SetAttribute({},{})\n",
+                project::quote(name),
+                project::literal(value)?
             ));
         }
         if staged.is_some() {

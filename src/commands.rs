@@ -1,7 +1,7 @@
 use crate::{
     cli::{Cli, Command, Vm},
     mcp_client::{self, payload, Client},
-    project, stage, sync, Result,
+    place, project, publish, stage, sync, Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -383,6 +383,26 @@ pub fn encode_image(bytes: Vec<u8>, extension: &str) -> Result<Vec<u8>> {
     }
 }
 pub fn dispatch(cli: &Cli) -> Result<()> {
+    if let Command::Build { target, output } = &cli.command {
+        let result = place::build(target.as_deref().unwrap_or(Path::new(".")), output)?;
+        print(
+            cli,
+            &serde_json::to_value(&result)?,
+            &format!(
+                "built {} ({} instances, {:.1} KiB) in {}ms",
+                result.path.display(),
+                result.instances,
+                result.bytes as f64 / 1024.0,
+                result.elapsed_ms
+            ),
+        );
+        return Ok(());
+    }
+    if let Command::Publish(args) = &cli.command {
+        let result = publish::publish(args, cli.studio.as_deref())?;
+        print(cli, &serde_json::to_value(&result)?, &result.to_string());
+        return Ok(());
+    }
     if let Command::Stage { source, ns, clean } = &cli.command {
         let result = stage::stage(source, ns, *clean)?;
         print(
@@ -583,7 +603,9 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             };
             print(cli, &result, &message);
         }
-        Command::Ls | Command::Stage { .. } => unreachable!(),
+        Command::Ls | Command::Stage { .. } | Command::Build { .. } | Command::Publish(_) => {
+            unreachable!()
+        }
     }
     Ok(())
 }

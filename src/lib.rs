@@ -1,7 +1,9 @@
 pub mod cli;
 pub mod commands;
 pub mod mcp_client;
+mod place;
 pub mod project;
+mod publish;
 pub mod stage;
 pub mod sync;
 
