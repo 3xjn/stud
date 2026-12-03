@@ -6,7 +6,6 @@ default-run = "stud"
 description = "Sync, build, test, and publish Roblox projects"
 license = "MIT"
 repository = "https://github.com/3xjn/stud"
-homepage = "https://github.com/3xjn/stud"
 keywords = ["roblox", "studio", "luau", "cli", "gamedev"]
 categories = ["command-line-utilities", "development-tools"]
 

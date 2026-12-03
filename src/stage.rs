@@ -32,6 +32,10 @@ pub fn digest(path: &Path) -> Result<Vec<u8>> {
 }
 pub fn safe_path(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
         if let Ok(meta) = fs::symlink_metadata(ancestor) {
             #[cfg(windows)]
             {
