@@ -234,6 +234,48 @@ fn discover_key(
     Err("Open Cloud API key not found; set ROBLOX_OPEN_CLOUD_API_KEY or pass --key-file".into())
 }
 
+pub(crate) fn api_key_status(directory: &Path) -> Option<String> {
+    for name in KEY_ENV_VARS {
+        if let Ok(key) = env::var(name) {
+            if trim_key(&key).is_some() {
+                return Some(format!("env:{name}"));
+            }
+        }
+    }
+    if let Some(file) = env::var_os("STUD_API_KEY_FILE") {
+        let p = PathBuf::from(&file);
+        if p.is_file() && read_key(&p).is_ok() {
+            return Some(format!("file:{}", p.display()));
+        }
+    }
+    let git_root = directory
+        .ancestors()
+        .find(|path| path.join(".git").exists());
+    for path in std::iter::once(directory).chain(git_root.filter(|&root| root != directory)) {
+        for name in [".roblox-opencloud-key", ".stud-key"] {
+            let file = path.join(name);
+            if file.is_file() && read_key(&file).is_ok() {
+                return Some(format!("file:{}", file.display()));
+            }
+        }
+    }
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        let home = PathBuf::from(home);
+        for name in [".config/stud/opencloud_key", ".roblox_opencloud_key.txt"] {
+            let file = home.join(name);
+            if file.is_file() && read_key(&file).is_ok() {
+                return Some(format!("file:{}", file.display()));
+            }
+        }
+        if let Ok(Some(file)) = scoped_key_file(&home, directory, None) {
+            if read_key(&file).is_ok() {
+                return Some(format!("file:{}", file.display()));
+            }
+        }
+    }
+    None
+}
+
 fn scoped_key_file(
     home: &Path,
     directory: &Path,

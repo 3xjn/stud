@@ -1,6 +1,9 @@
 pub mod cli;
 pub mod commands;
+pub mod desktop;
+pub mod input;
 pub mod mcp_client;
+pub mod multi;
 mod place;
 pub mod project;
 mod publish;

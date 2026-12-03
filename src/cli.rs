@@ -2,11 +2,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Sync, build, and publish Roblox projects")]
+#[command(version, about = "Sync, build, test, and publish Roblox projects")]
 pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
-    /// Studio id, name, or file substring (case insensitive).
+    /// Studio id, name, file substring, or multi role (server, client:1, p1, ...).
     #[arg(short = 's', long, global = true)]
     pub studio: Option<String>,
     #[command(subcommand)]
@@ -17,6 +17,8 @@ pub struct Cli {
 pub enum Command {
     /// List connected Studio windows and the active content directory.
     Ls,
+    /// Check local Roblox Studio, MCP, desktop, and Open Cloud health.
+    Doctor,
     /// Sync a project file or directory into Studio's Edit DataModel.
     Sync {
         target: Option<PathBuf>,
@@ -29,6 +31,12 @@ pub enum Command {
         /// Reapply all mapped instances and properties.
         #[arg(long)]
         force: bool,
+        /// Continuously watch project files and sync on change.
+        #[arg(long)]
+        watch: bool,
+        /// Polling interval for --watch (e.g. 300ms, 1s).
+        #[arg(long, default_value = "300ms", value_parser = duration)]
+        interval: Duration,
     },
     /// Build a local Roblox place without Studio.
     Build {
@@ -47,12 +55,33 @@ pub enum Command {
         #[arg(long)]
         clean: bool,
     },
-    /// Start a playtest and wait for a live DataModel.
+    /// Open a place file or project in Roblox Studio (optionally on a silent background desktop).
+    Open {
+        /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
+        target: Option<PathBuf>,
+        /// Run Studio on an isolated silent background desktop (Windows) and mute audio.
+        #[arg(long)]
+        silent: bool,
+        /// Mute Studio audio once connected.
+        #[arg(long)]
+        mute: bool,
+        /// Wait for Studio to connect to StudioMCP and print its studio_id.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value = "30s", value_parser = duration)]
+        timeout: Duration,
+    },
+    /// Manage multi-client local Server + N Clients playtest sessions.
+    Multi {
+        #[command(subcommand)]
+        action: MultiCommand,
+    },
+    /// Start a solo playtest and wait for a live DataModel.
     Play {
         #[arg(long, default_value = "15s", value_parser = duration)]
         timeout: Duration,
     },
-    /// Stop a playtest and wait for Edit mode.
+    /// Stop a solo playtest and wait for Edit mode.
     Stop {
         #[arg(long, default_value = "15s", value_parser = duration)]
         timeout: Duration,
@@ -62,13 +91,30 @@ pub enum Command {
         code: Option<String>,
         #[arg(long, value_enum)]
         vm: Option<Vm>,
+        /// Override RPC timeout (e.g. 10s, 5000ms).
+        #[arg(long, value_parser = duration)]
+        timeout: Option<Duration>,
+        /// Run against every client in the active `stud multi` session.
+        #[arg(long)]
+        all_clients: bool,
     },
-    /// Tail Studio output.
+    /// Send mouse, keyboard, or gamepad input to a live Client playtest.
+    Input {
+        #[command(subcommand)]
+        action: InputCommand,
+    },
+    /// Tail or follow Studio output logs.
     Logs {
         #[arg(short = 'n', default_value_t = 30)]
         lines: usize,
         #[arg(long)]
         errors: bool,
+        /// Stream new log lines as they arrive.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Polling interval for --follow.
+        #[arg(long, default_value = "500ms", value_parser = duration)]
+        interval: Duration,
     },
     /// Capture the viewport as PNG or JPEG.
     Snap {
@@ -78,12 +124,153 @@ pub enum Command {
         pos: Option<[f64; 3]>,
         #[arg(long, value_parser = vector, allow_hyphen_values = true, requires = "pos")]
         look: Option<[f64; 3]>,
+        /// Override capture timeout (e.g. 8s).
+        #[arg(long, value_parser = duration)]
+        timeout: Option<Duration>,
+    },
+    /// Mute or unmute Studio audio (idempotent).
+    Mute {
+        /// Desired mute state (defaults to `on`).
+        #[arg(value_enum, default_value_t = ToggleState::On)]
+        state: ToggleState,
     },
     /// Save the open place (does not publish).
     Save {
         #[arg(long)]
         notes: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MultiCommand {
+    /// Launch a local Roblox Server + N connected Client Studios.
+    Start(MultiStartArgs),
+    /// Add more Client Studio(s) to the active `stud multi` session.
+    Add {
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+        #[arg(long, default_value = "45s", value_parser = duration)]
+        timeout: Duration,
+    },
+    /// Inspect the active `stud multi` session, roles, PIDs, and studio IDs.
+    Status,
+    /// Terminate all spawned Server + Client Studios and restore server.rbxl.
+    Stop,
+}
+
+#[derive(Args, Debug)]
+pub struct MultiStartArgs {
+    /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
+    pub target: Option<PathBuf>,
+    /// Number of local test clients to connect (1..=8).
+    #[arg(short = 'c', long, default_value_t = 2)]
+    pub clients: usize,
+    /// Local RakNet server port (auto-picked if omitted).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Startup timeout for server + all clients.
+    #[arg(long, default_value = "45s", value_parser = duration)]
+    pub timeout: Duration,
+    /// Run Server + Client Studios on an isolated silent background desktop (Windows) and mute audio.
+    #[arg(long)]
+    pub silent: bool,
+    /// Mute Studio audio on all spawned Server + Client Studios.
+    #[arg(long)]
+    pub mute: bool,
+    /// Stop an existing `stud multi` session before starting a new one.
+    #[arg(long)]
+    pub replace: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InputCommand {
+    /// Click at screen coordinates or on a GuiObject path.
+    Click {
+        #[arg(allow_hyphen_values = true)]
+        x: Option<f64>,
+        #[arg(allow_hyphen_values = true)]
+        y: Option<f64>,
+        /// Target GuiObject path (e.g. LocalPlayer.PlayerGui.MyGui.PlayBtn).
+        #[arg(long)]
+        path: Option<String>,
+        /// Send a right-click instead of left-click.
+        #[arg(long)]
+        right: bool,
+        /// Send a double-click.
+        #[arg(long)]
+        double: bool,
+    },
+    /// Move the mouse cursor to screen coordinates or a GuiObject path.
+    Move {
+        #[arg(allow_hyphen_values = true)]
+        x: Option<f64>,
+        #[arg(allow_hyphen_values = true)]
+        y: Option<f64>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Scroll mouse wheel (positive = up, negative = down).
+    Scroll {
+        #[arg(allow_hyphen_values = true)]
+        delta: i32,
+        #[arg(allow_hyphen_values = true)]
+        x: Option<f64>,
+        #[arg(allow_hyphen_values = true)]
+        y: Option<f64>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Click-and-drag from (x1, y1) to (x2, y2).
+    Drag {
+        #[arg(allow_hyphen_values = true)]
+        x1: f64,
+        #[arg(allow_hyphen_values = true)]
+        y1: f64,
+        #[arg(allow_hyphen_values = true)]
+        x2: f64,
+        #[arg(allow_hyphen_values = true)]
+        y2: f64,
+        #[arg(long)]
+        right: bool,
+        #[arg(long, value_parser = duration)]
+        hold: Option<Duration>,
+    },
+    /// Press, hold, or release a keyboard or gamepad KeyCode (e.g. Space, Return, ButtonA).
+    Key {
+        key: String,
+        #[arg(long, conflicts_with_all = ["up", "hold"])]
+        down: bool,
+        #[arg(long, conflicts_with_all = ["down", "hold"])]
+        up: bool,
+        #[arg(long, value_parser = duration)]
+        hold: Option<Duration>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Send text input (optionally focusing a TextBox path first).
+    Type {
+        text: String,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Send a raw JSON array of mouse or keyboard actions (inline JSON or file path).
+    Batch {
+        #[arg(value_enum)]
+        kind: InputKind,
+        actions: String,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum InputKind {
+    Mouse,
+    Keyboard,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum ToggleState {
+    On,
+    Off,
 }
 
 #[derive(Args, Debug)]

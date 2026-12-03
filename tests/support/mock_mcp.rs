@@ -63,10 +63,15 @@ fn serve() -> stud::Result<()> {
                 assert!(initialized && notified, "handshake order");
                 let name = request["params"]["name"].as_str().unwrap();
                 let args = &request["params"]["arguments"];
-                if name != "list_roblox_studios" {
+                if name != "list_roblox_studios" && scenario != "multi" {
                     assert_eq!(args["studio_id"], "mock-studio");
                 }
                 match name {
+                    "list_roblox_studios" if scenario == "multi" => text(json!({"studios":[
+                        {"id":"srv-studio","name":null},
+                        {"id":"c1-studio","name":null},
+                        {"id":"c2-studio","name":null}
+                    ]})),
                     "list_roblox_studios" if scenario == "publish" => text(json!({"studios":[
                         {"id":"other-studio","name":"Another Place","placeId":99},
                         {"id":"mock-studio","name":"Test Place","placeId":12}
@@ -187,6 +192,24 @@ fn serve() -> stud::Result<()> {
                     "save_place" => text(
                         json!({"status":if scenario=="save-busy"{"Busy"}else{"Saved"},"message":"mock save","notesSaved":scenario!="notes-failed","notesError":"mock note failure"}),
                     ),
+                    "user_mouse_input" => text(json!({
+                        "ok": true,
+                        "tool": "user_mouse_input",
+                        "studio_id": args["studio_id"],
+                        "actions": args["actions"]
+                    })),
+                    "user_keyboard_input" => text(json!({
+                        "ok": true,
+                        "tool": "user_keyboard_input",
+                        "studio_id": args["studio_id"],
+                        "actions": args["actions"]
+                    })),
+                    "open_plugin" => text(json!({
+                        "ok": true,
+                        "plugin_id": args["plugin_id"],
+                        "item_id": args["item_id"],
+                        "open": args["open"]
+                    })),
                     _ => panic!("unexpected tool {name}"),
                 }
             }

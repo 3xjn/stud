@@ -232,6 +232,7 @@ impl Fixture {
         command
             .env("STUD_MCP_BIN", env!("CARGO_BIN_EXE_stud-mock"))
             .env("STUD_CONTENT_DIR", self.root.join("content"))
+            .env("STUD_MULTI_SESSION_FILE", self.root.join("multi-session.json"))
             .env("STUD_MOCK_ROOT", &self.root)
             .env("STUD_MOCK_SCENARIO", scenario)
             .env("STUD_RPC_TIMEOUT_MS", "1000")
@@ -1388,4 +1389,161 @@ fn service_paths_singleton_containers_and_root_properties_are_typed() {
         .unwrap()
         .contains("out.fingerprints['']=fp(game)"));
     assert!(full_moon::parse(&sync::fingerprint_code(&p).unwrap()).is_ok());
+}
+
+#[test]
+fn input_commands_dispatch_mouse_and_keyboard_actions() {
+    let f = Fixture::new();
+
+    let click = f.run(&["input", "click", "120", "240", "--right", "--double"]);
+    assert_eq!(click["ok"], true);
+    assert_eq!(click["button"], "right");
+    assert_eq!(click["double"], true);
+    assert_eq!(click["result"]["actions"].as_array().unwrap().len(), 3);
+
+    let path_click = f.run(&["input", "click", "--path", "LocalPlayer.PlayerGui.Hud.PlayBtn"]);
+    assert_eq!(path_click["result"]["actions"][0]["instance_path"], "LocalPlayer.PlayerGui.Hud.PlayBtn");
+
+    let scroll = f.run(&["input", "scroll", "-3", "400", "500"]);
+    assert_eq!(scroll["action"], "scrollDown");
+    assert_eq!(scroll["count"], 3);
+
+    let drag = f.run(&["input", "drag", "10", "20", "110", "120"]);
+    assert_eq!(drag["action"], "drag");
+    assert_eq!(drag["result"]["actions"].as_array().unwrap().len(), 6);
+
+    let key = f.run(&["input", "key", "ButtonA", "--hold", "250ms"]);
+    assert_eq!(key["key"], "ButtonA");
+    assert_eq!(key["result"]["actions"][0]["action"], "keyDown");
+    assert_eq!(key["result"]["actions"][1]["wait_time_ms"], 250);
+    assert_eq!(key["result"]["actions"][2]["action"], "keyUp");
+
+    let typed = f.run(&["input", "type", "Sonic", "--path", "LocalPlayer.PlayerGui.Box"]);
+    assert_eq!(typed["len"], 5);
+    assert_eq!(typed["result"]["actions"][0]["text_inputs"], "Sonic");
+}
+
+#[test]
+fn mute_doctor_and_bom_crlf_run_normalization() {
+    let f = Fixture::new();
+
+    let muted = f.run(&["mute", "on"]);
+    assert_eq!(muted["muted"], true);
+    assert_eq!(muted["result"]["plugin_id"], "AppConfiguration");
+    assert_eq!(muted["result"]["item_id"], "ToggleAudio");
+
+    let unmuted = f.run(&["mute", "off"]);
+    assert_eq!(unmuted["muted"], false);
+
+    let doc = f.run(&["doctor"]);
+    assert_eq!(doc["studio_mcp_status"], "connected");
+    assert_eq!(doc["connected_studios"], 1);
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+
+    // Pipe UTF-8 BOM + CRLF Luau code into `stud run -`
+    let mut child = f
+        .command("play")
+        .args(["run", "-", "--timeout", "3s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("\u{feff}local x = 1\r\nreturn x\r\n".as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["code"], "local x = 1\nreturn x\n");
+    assert_eq!(parsed["vm"], "Client");
+}
+
+#[test]
+fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
+    let f = Fixture::new();
+    let srv_rbxl = f.root.join("server.rbxl");
+    let srv_bak = f.root.join("server.rbxl.stud-backup");
+    fs::write(&srv_rbxl, b"new-test-place").unwrap();
+    fs::write(&srv_bak, b"original-server-rbxl").unwrap();
+
+    let session = stud::multi::MultiSession {
+        place: "demo.rbxl".into(),
+        port: 54789,
+        silent: true,
+        muted: true,
+        desktop: Some("stud-multi-54789".into()),
+        server_pid: 0,
+        server_studio_id: "srv-studio".into(),
+        server_rbxl_path: srv_rbxl.clone(),
+        server_rbxl_backup: Some(srv_bak.clone()),
+        server_rbxl_existed: true,
+        started_unix: 1,
+        clients: vec![
+            stud::multi::MultiClient {
+                index: 1,
+                pid: 0,
+                studio_id: "c1-studio".into(),
+                player_name: "Player1".into(),
+                user_id: -1,
+            },
+            stud::multi::MultiClient {
+                index: 2,
+                pid: 0,
+                studio_id: "c2-studio".into(),
+                player_name: "Player2".into(),
+                user_id: -2,
+            },
+        ],
+    };
+    fs::write(
+        f.root.join("multi-session.json"),
+        serde_json::to_string_pretty(&session).unwrap(),
+    )
+    .unwrap();
+
+    // Role addressing picks Server VM automatically on -s server and Client VM on -s client:2
+    let srv_run = f.command("multi").args(["-s", "server", "run", "return 1"]).output().unwrap();
+    assert!(srv_run.status.success(), "{}", String::from_utf8_lossy(&srv_run.stdout));
+    let srv_val: Value = serde_json::from_slice(&srv_run.stdout).unwrap();
+    assert_eq!(srv_val["vm"], "Server");
+
+    let c2_run = f.command("multi").args(["-s", "p2", "run", "return 2"]).output().unwrap();
+    assert!(c2_run.status.success(), "{}", String::from_utf8_lossy(&c2_run.stdout));
+    let c2_val: Value = serde_json::from_slice(&c2_run.stdout).unwrap();
+    assert_eq!(c2_val["vm"], "Client");
+
+    // Fan-out across all multi clients
+    let all_run = f.command("multi").args(["run", "--all-clients", "return 9"]).output().unwrap();
+    assert!(all_run.status.success(), "{}", String::from_utf8_lossy(&all_run.stdout));
+    let all_val: Value = serde_json::from_slice(&all_run.stdout).unwrap();
+    let results = all_val["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["role"], "client:1");
+    assert_eq!(results[1]["role"], "client:2");
+
+    // Stop restores original server.rbxl and clears session file
+    let stop_out = f.command("multi").args(["multi", "stop"]).output().unwrap();
+    assert!(stop_out.status.success(), "{}", String::from_utf8_lossy(&stop_out.stdout));
+    let stop_val: Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stop_val["had_session"], true);
+    assert_eq!(stop_val["restored_server_rbxl"], true);
+    assert_eq!(fs::read(&srv_rbxl).unwrap(), b"original-server-rbxl");
+    assert!(!f.root.join("multi-session.json").exists());
+}
+
+#[test]
+fn win32_arg_quoting_handles_spaces_and_quotes() {
+    assert_eq!(stud::desktop::quote_win32_arg("simple"), "simple");
+    assert_eq!(
+        stud::desktop::quote_win32_arg(r#"C:\My Files\place.rbxl"#),
+        r#""C:\My Files\place.rbxl""#
+    );
+    assert_eq!(
+        stud::desktop::quote_win32_arg(r#"say "hi""#),
+        r#""say \"hi\"""#
+    );
 }

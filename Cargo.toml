@@ -1,9 +1,30 @@
 [package]
 name = "stud"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 default-run = "stud"
-description = "Sync, build, and publish Roblox projects"
+description = "Sync, build, test, and publish Roblox projects"
+license = "MIT"
+repository = "https://github.com/3xjn/stud"
+homepage = "https://github.com/3xjn/stud"
+keywords = ["roblox", "studio", "luau", "cli", "gamedev"]
+categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.binstall]
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-windows-x86_64.zip"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-macos-aarch64.zip"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-macos-x86_64.zip"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-linux-x86_64.zip"
 
 [dependencies]
 base64 = "0.22"

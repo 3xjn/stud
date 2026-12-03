@@ -1,7 +1,7 @@
 use crate::Result;
 use serde_json::{json, Value};
 use std::{
-    env, fs,
+    env,
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -25,23 +25,66 @@ pub fn content_dir() -> Result<PathBuf> {
     if let Some(path) = env::var_os("STUD_CONTENT_DIR") {
         return Ok(path.into());
     }
-    let output = hidden_command("reg.exe")
-        .args([
-            "query",
-            r"HKCU\Software\Roblox\RobloxStudio",
-            "/v",
-            "ContentFolder",
-        ])
-        .output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        for kind in ["REG_SZ", "REG_EXPAND_SZ"] {
-            if let Some((_, path)) = line.split_once(kind) {
-                return Ok(PathBuf::from(path.trim()));
+    #[cfg(windows)]
+    {
+        let output = hidden_command("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Roblox\RobloxStudio",
+                "/v",
+                "ContentFolder",
+            ])
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            for kind in ["REG_SZ", "REG_EXPAND_SZ"] {
+                if let Some((_, path)) = line.split_once(kind) {
+                    return Ok(PathBuf::from(path.trim()));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app in macos_studio_apps() {
+            let content = app.join("Contents/Resources/content");
+            if content.is_dir() {
+                return Ok(content);
             }
         }
     }
     Err("Studio ContentFolder not found; open Studio or set STUD_CONTENT_DIR".into())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_studio_apps() -> Vec<PathBuf> {
+    let mut apps = vec![PathBuf::from("/Applications/RobloxStudio.app")];
+    if let Some(home) = env::var_os("HOME") {
+        apps.push(PathBuf::from(home).join("Applications/RobloxStudio.app"));
+    }
+    apps
+}
+
+#[cfg(windows)]
+fn latest_windows_version_file(filename: &str) -> Option<PathBuf> {
+    let local = env::var_os("LOCALAPPDATA")?;
+    let mut versions = Vec::new();
+    let entries = std::fs::read_dir(PathBuf::from(local).join(r"Roblox\Versions")).ok()?;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("version-") {
+            continue;
+        }
+        let path = entry.path().join(filename);
+        if path.is_file() {
+            if let Ok(meta) = path.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    versions.push((modified, path));
+                }
+            }
+        }
+    }
+    versions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    versions.into_iter().next().map(|(_, p)| p)
 }
 
 pub fn discover() -> Result<PathBuf> {
@@ -52,35 +95,95 @@ pub fn discover() -> Result<PathBuf> {
         }
         return Ok(path);
     }
-    if let Ok(content) = content_dir() {
-        if let Some(parent) = content.parent() {
-            let binary = parent.join("StudioMCP.exe");
+    #[cfg(windows)]
+    {
+        if let Ok(content) = content_dir() {
+            if let Some(parent) = content.parent() {
+                let binary = parent.join("StudioMCP.exe");
+                if binary.is_file() {
+                    return Ok(binary);
+                }
+            }
+        }
+        if let Some(path) = latest_windows_version_file("StudioMCP.exe") {
+            return Ok(path);
+        }
+        Err("StudioMCP.exe not found; install Roblox Studio or set STUD_MCP_BIN".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app in macos_studio_apps() {
+            let binary = app.join("Contents/MacOS/StudioMCP");
             if binary.is_file() {
                 return Ok(binary);
             }
         }
+        Err("StudioMCP not found in RobloxStudio.app; install Roblox Studio or set STUD_MCP_BIN".into())
     }
-    let local =
-        env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable; set STUD_MCP_BIN")?;
-    let mut versions = Vec::new();
-    if let Ok(entries) = fs::read_dir(PathBuf::from(local).join(r"Roblox\Versions")) {
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_name().to_string_lossy().starts_with("version-") {
-                continue;
-            }
-            let path = entry.path().join("StudioMCP.exe");
-            if path.is_file() {
-                versions.push((path.metadata()?.modified()?, path));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("Roblox Studio MCP is only available on Windows and macOS; set STUD_MCP_BIN to override".into())
+    }
+}
+
+pub fn studio_bin() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("STUD_STUDIO_BIN") {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err(format!("STUD_STUDIO_BIN does not exist: {}", path.display()).into());
+        }
+        return Ok(path);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(content) = content_dir() {
+            if let Some(parent) = content.parent() {
+                let binary = parent.join("RobloxStudioBeta.exe");
+                if binary.is_file() {
+                    return Ok(binary);
+                }
             }
         }
+        if let Some(path) = latest_windows_version_file("RobloxStudioBeta.exe") {
+            return Ok(path);
+        }
+        Err("RobloxStudioBeta.exe not found; install Roblox Studio or set STUD_STUDIO_BIN".into())
     }
-    versions.sort_by_key(|a| std::cmp::Reverse(a.0));
-    versions
-        .into_iter()
-        .next()
-        .map(|(_, p)| p)
-        .ok_or_else(|| "StudioMCP.exe not found; install Roblox Studio or set STUD_MCP_BIN".into())
+    #[cfg(target_os = "macos")]
+    {
+        for app in macos_studio_apps() {
+            let binary = app.join("Contents/MacOS/RobloxStudio");
+            if binary.is_file() {
+                return Ok(binary);
+            }
+        }
+        Err("RobloxStudio not found in /Applications/RobloxStudio.app; set STUD_STUDIO_BIN".into())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("Roblox Studio binary is only available on Windows and macOS; set STUD_STUDIO_BIN to override".into())
+    }
+}
+
+pub fn server_rbxl_path() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("STUD_SERVER_RBXL") {
+        return Ok(PathBuf::from(path));
+    }
+    #[cfg(windows)]
+    {
+        let local = env::var_os("LOCALAPPDATA")
+            .ok_or("LOCALAPPDATA is unavailable; set STUD_SERVER_RBXL")?;
+        Ok(PathBuf::from(local).join(r"Roblox\server.rbxl"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME").ok_or("HOME is unavailable; set STUD_SERVER_RBXL")?;
+        Ok(PathBuf::from(home).join("Library/Roblox/server.rbxl"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Ok(env::temp_dir().join("stud-server.rbxl"))
+    }
 }
 
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);

@@ -1,15 +1,20 @@
 use crate::{
-    cli::{Cli, Command, Vm},
+    cli::{Cli, Command, MultiCommand, ToggleState, Vm},
+    desktop, input,
     mcp_client::{self, payload, Client},
-    place, project, publish, stage, sync, Result,
+    multi,
+    place::{self, Format},
+    project, publish, stage, sync, Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read},
-    path::Path,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub fn print(cli: &Cli, value: &Value, text: &str) {
@@ -34,6 +39,20 @@ fn field<'a>(value: &'a Value, name: &str) -> &'a str {
 pub fn select(studios: &[Value], target: Option<&str>, cwd: &Path) -> Result<Value> {
     if studios.is_empty() {
         return Err("no connected Studios; enable Studio's MCP server and open a place".into());
+    }
+    if let Some(t) = target {
+        if let Some((role_id, _)) = multi::resolve_role(t) {
+            if let Some(found) = studios
+                .iter()
+                .find(|v| field(v, "id").eq_ignore_ascii_case(&role_id))
+            {
+                return Ok(found.clone());
+            }
+            return Err(format!(
+                "multi-client role '{t}' ({role_id}) is not currently connected to StudioMCP; check `stud multi status`"
+            )
+            .into());
+        }
     }
     let needle = target.map(str::to_lowercase).unwrap_or_else(|| {
         cwd.file_name()
@@ -78,7 +97,13 @@ pub fn select(studios: &[Value], target: Option<&str>, cwd: &Path) -> Result<Val
         },
         studios
             .iter()
-            .map(|v| format!("{} ({})", field(v, "id"), field(v, "name")))
+            .map(|v| {
+                let sid = field(v, "id");
+                let label = multi::role_for_studio(sid)
+                    .map(|(_, l)| l)
+                    .unwrap_or_else(|| field(v, "name").to_owned());
+                format!("{sid} ({label})")
+            })
             .collect::<Vec<_>>()
             .join(", ")
     )
@@ -135,7 +160,7 @@ pub fn transition(client: &mut Client, id: &str, start: bool, timeout: Duration)
             if (start && playing) || (!start && !playing && available(&current, "Edit")) {
                 return Ok(());
             }
-            std::thread::sleep(
+            thread::sleep(
                 Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
@@ -143,12 +168,15 @@ pub fn transition(client: &mut Client, id: &str, start: bool, timeout: Duration)
     client.timeout = previous;
     result
 }
+pub fn normalize_luau(raw: &str) -> String {
+    raw.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+}
 fn read_code(argument: Option<&str>) -> Result<String> {
-    match argument {
+    let raw = match argument {
         None | Some("-") => {
             let mut text = String::new();
             io::stdin().read_to_string(&mut text)?;
-            Ok(text)
+            text
         }
         Some(text) => {
             let path = Path::new(text);
@@ -157,12 +185,13 @@ fn read_code(argument: Option<&str>) -> Result<String> {
                     e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau")
                 })
             {
-                Ok(fs::read_to_string(path)?)
+                fs::read_to_string(path)?
             } else {
-                Ok(text.into())
+                text.into()
             }
         }
-    }
+    };
+    Ok(normalize_luau(&raw))
 }
 pub fn log_lines(value: &Value) -> Vec<String> {
     match value {
@@ -190,6 +219,39 @@ pub fn log_lines(value: &Value) -> Vec<String> {
         Value::Null => Vec::new(),
         _ => vec![value.to_string()],
     }
+}
+fn filter_log_lines(mut output: Vec<String>, errors: bool) -> Vec<String> {
+    if errors {
+        output.retain(|s| {
+            let s = s.to_lowercase();
+            ["error", "stack", "[port-error]", "warn"]
+                .iter()
+                .any(|needle| s.contains(needle))
+        });
+    }
+    output
+}
+fn project_signature(proj: &project::Project) -> String {
+    let mut out = String::new();
+    for n in &proj.nodes {
+        out.push_str(&n.key());
+        out.push('=');
+        out.push_str(&n.fingerprint());
+        if !n.properties.is_empty() {
+            if let Ok(s) = serde_json::to_string(&n.properties) {
+                out.push('|');
+                out.push_str(&s);
+            }
+        }
+        if !n.attributes.is_empty() {
+            if let Ok(s) = serde_json::to_string(&n.attributes) {
+                out.push('@');
+                out.push_str(&s);
+            }
+        }
+        out.push('\n');
+    }
+    out
 }
 pub fn image_bytes(value: &Value) -> Result<Vec<u8>> {
     fn search(value: &Value) -> Option<Vec<u8>> {
@@ -382,7 +444,271 @@ pub fn encode_image(bytes: Vec<u8>, extension: &str) -> Result<Vec<u8>> {
         Ok(out)
     }
 }
+fn format_multi_session(session: &multi::MultiSession) -> String {
+    let mut lines = vec![format!(
+        "multi session active on 127.0.0.1:{} ({}{}{})",
+        session.port,
+        session.place,
+        if session.silent { ", silent" } else { "" },
+        if session.muted { ", muted" } else { "" },
+    )];
+    if let Some(d) = &session.desktop {
+        lines.push(format!("  desktop:  {d}"));
+    }
+    lines.push(format!(
+        "  server:   {}  (pid {})",
+        session.server_studio_id, session.server_pid
+    ));
+    for c in &session.clients {
+        lines.push(format!(
+            "  client:{}  {}  [{} id={}]  (pid {})",
+            c.index, c.studio_id, c.player_name, c.user_id, c.pid
+        ));
+    }
+    lines.join("\n")
+}
+fn run_doctor(cli: &Cli) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mcp = mcp_client::discover();
+    let studio = mcp_client::studio_bin();
+    let content = mcp_client::content_dir();
+    let server_rbxl = mcp_client::server_rbxl_path();
+    let desktop_name = desktop::current_desktop_name();
+    let open_cloud_key = publish::api_key_status(&cwd);
+    let multi_status = multi::status_value();
+
+    let (connected_count, mcp_status) = if mcp.is_ok() {
+        match Client::connect().and_then(|mut c| studios(&mut c)) {
+            Ok(list) => (Some(list.len()), "connected".to_owned()),
+            Err(e) => (None, format!("error: {e}")),
+        }
+    } else {
+        (None, "StudioMCP binary not found".to_owned())
+    };
+
+    let report = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "desktop": desktop_name,
+        "studio_mcp": mcp.as_ref().ok().map(|p| p.display().to_string()),
+        "studio_mcp_status": mcp_status,
+        "connected_studios": connected_count,
+        "studio_bin": studio.as_ref().ok().map(|p| p.display().to_string()),
+        "content_folder": content.as_ref().ok().map(|p| p.display().to_string()),
+        "server_rbxl": server_rbxl.as_ref().ok().map(|p| p.display().to_string()),
+        "open_cloud_key": open_cloud_key,
+        "multi_session": multi_status,
+    });
+
+    let mut lines = vec![
+        format!("stud {} ({}/{})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "StudioMCP:      {}",
+            mcp.as_ref()
+                .map(|p| format!("{} ({mcp_status})", p.display()))
+                .unwrap_or_else(|e| format!("MISSING ({e})"))
+        ),
+        format!(
+            "RobloxStudio:   {}",
+            studio
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| format!("MISSING ({e})"))
+        ),
+        format!(
+            "ContentFolder:  {}",
+            content
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| format!("MISSING ({e})"))
+        ),
+        format!(
+            "Studios:        {}",
+            connected_count.map_or_else(|| "unavailable".into(), |n| format!("{n} connected"))
+        ),
+        format!(
+            "OpenCloudKey:   {}",
+            open_cloud_key.as_deref().unwrap_or("not configured")
+        ),
+    ];
+    if let Some(d) = &desktop_name {
+        lines.push(format!(
+            "Desktop:        {d}{}",
+            if desktop::is_already_hidden_desktop() {
+                " (isolated/silent)"
+            } else {
+                ""
+            }
+        ));
+    }
+    if multi_status["active"].as_bool().unwrap_or(false) {
+        lines.push(format!(
+            "MultiSession:   active on port {} ({} clients)",
+            multi_status["port"],
+            multi_status["clients"].as_array().map_or(0, Vec::len)
+        ));
+    } else {
+        lines.push("MultiSession:   none".into());
+    }
+    print(cli, &report, &lines.join("\n"));
+    Ok(())
+}
+fn run_open(
+    cli: &Cli,
+    target: Option<&Path>,
+    silent: bool,
+    mute: bool,
+    wait: bool,
+    timeout: Duration,
+) -> Result<()> {
+    let studio_exe = mcp_client::studio_bin()?;
+    let target = target.unwrap_or(Path::new("."));
+    let place_path: PathBuf = if Format::from_path(target).is_some() && !target.is_dir() {
+        target.canonicalize().unwrap_or_else(|_| target.to_path_buf())
+    } else {
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != ".")
+            .unwrap_or("place");
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let out = std::env::temp_dir().join(format!("stud-open-{stem}-{ts}.rbxl"));
+        place::build(target, &out)?;
+        out
+    };
+
+    let should_wait = wait || silent || mute;
+    let mut mcp = if should_wait {
+        Some(Client::connect()?)
+    } else {
+        None
+    };
+    let before: BTreeSet<String> = if let Some(c) = mcp.as_mut() {
+        studios(c)?
+            .into_iter()
+            .filter_map(|s| s.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() % 100_000);
+    let guard = if silent {
+        desktop::create_hidden_desktop(&format!("stud-open-{ts}"))
+    } else {
+        None
+    };
+    let desktop_spec = guard.as_ref().map(desktop::DesktopGuard::desktop_spec);
+    let desktop_name = guard
+        .as_ref()
+        .map(|g| g.name.clone())
+        .or_else(|| if silent { desktop::current_desktop_name() } else { None });
+
+    let args = vec![place_path.to_string_lossy().into_owned()];
+    let pid = desktop::spawn_studio(&studio_exe, &args, desktop_spec.as_deref())?;
+
+    let mut studio_id: Option<String> = None;
+    let should_mute = silent || mute;
+    if let Some(c) = mcp.as_mut() {
+        let deadline = Instant::now() + timeout;
+        let prev = c.timeout;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            c.timeout = prev.min(Duration::from_secs(5)).min(rem);
+            if let Ok(list) = studios(c) {
+                for s in list {
+                    let id = field(&s, "id");
+                    let mode = field(&s, "mode");
+                    if !id.is_empty() && !before.contains(id) && mode != "Unavailable" && !mode.is_empty() {
+                        studio_id = Some(id.to_owned());
+                        break;
+                    }
+                }
+            }
+            if studio_id.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
+        }
+        c.timeout = prev;
+        if let Some(sid) = &studio_id {
+            if should_mute {
+                let _ = multi::set_studio_mute(c, sid, true);
+            }
+        } else if wait {
+            return Err(format!(
+                "opened Studio (pid {pid}) but it did not connect to StudioMCP within {:.1}s",
+                timeout.as_secs_f64()
+            )
+            .into());
+        }
+    }
+    drop(guard);
+
+    let text = match &studio_id {
+        Some(sid) => format!(
+            "opened {} -> {sid} (pid {pid}{}{})",
+            place_path.display(),
+            if silent { ", silent" } else { "" },
+            if should_mute { ", muted" } else { "" }
+        ),
+        None => format!(
+            "opened {} (pid {pid}{})",
+            place_path.display(),
+            if silent { ", silent" } else { "" }
+        ),
+    };
+    print(
+        cli,
+        &json!({
+            "pid": pid,
+            "studio_id": studio_id,
+            "place": place_path,
+            "silent": silent,
+            "muted": should_mute,
+            "desktop": desktop_name,
+        }),
+        &text,
+    );
+    Ok(())
+}
+fn format_sync_summary(
+    result: &sync::Summary,
+    studio_name: &str,
+    hot: bool,
+    dry_run: bool,
+) -> String {
+    let mut text = format!(
+        "{} {} changed, {} added ({} unchanged",
+        if dry_run { "would sync" } else { "synced" },
+        result.changed,
+        result.added,
+        result.unchanged
+    );
+    if result.removed > 0 {
+        text.push_str(&format!(", {} removed", result.removed));
+    }
+    text.push_str(&format!(
+        ") -> {studio_name} [Edit] in {}ms",
+        result.elapsed_ms
+    ));
+    if hot {
+        text.push_str(&format!(
+            "; hot {} updated, {} missing",
+            result.hot_updated, result.hot_missing
+        ));
+    }
+    text
+}
 pub fn dispatch(cli: &Cli) -> Result<()> {
+    if matches!(cli.command, Command::Doctor) {
+        return run_doctor(cli);
+    }
     if let Command::Build { target, output } = &cli.command {
         let result = place::build(target.as_deref().unwrap_or(Path::new(".")), output)?;
         print(
@@ -415,6 +741,122 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::Open {
+        target,
+        silent,
+        mute,
+        wait,
+        timeout,
+    } = &cli.command
+    {
+        return run_open(cli, target.as_deref(), *silent, *mute, *wait, *timeout);
+    }
+    if let Command::Multi { action } = &cli.command {
+        match action {
+            MultiCommand::Start(args) => {
+                let session = multi::start(args)?;
+                print(
+                    cli,
+                    &serde_json::to_value(&session)?,
+                    &format_multi_session(&session),
+                );
+            }
+            MultiCommand::Add { count, timeout } => {
+                let session = multi::add_clients(*count, *timeout)?;
+                print(
+                    cli,
+                    &serde_json::to_value(&session)?,
+                    &format_multi_session(&session),
+                );
+            }
+            MultiCommand::Status => {
+                let status = multi::status_value();
+                if status["active"].as_bool().unwrap_or(false) {
+                    let mut lines = vec![format!(
+                        "multi session active on 127.0.0.1:{} ({})",
+                        status["port"],
+                        status["place"].as_str().unwrap_or("")
+                    )];
+                    lines.push(format!(
+                        "  server:   {}  [alive={}]  (pid {})",
+                        status["server"]["studio_id"].as_str().unwrap_or(""),
+                        status["server"]["alive"],
+                        status["server"]["pid"],
+                    ));
+                    if let Some(arr) = status["clients"].as_array() {
+                        for c in arr {
+                            lines.push(format!(
+                                "  {}  {}  [{} alive={}]  (pid {})",
+                                c["role"].as_str().unwrap_or(""),
+                                c["studio_id"].as_str().unwrap_or(""),
+                                c["player_name"].as_str().unwrap_or(""),
+                                c["alive"],
+                                c["pid"],
+                            ));
+                        }
+                    }
+                    print(cli, &status, &lines.join("\n"));
+                } else {
+                    print(cli, &status, "no active multi-client session");
+                }
+            }
+            MultiCommand::Stop => {
+                let report = multi::stop()?;
+                let text = if report.had_session {
+                    format!(
+                        "stopped multi session (terminated {} process(es){})",
+                        report.killed_pids.len(),
+                        if report.restored_server_rbxl {
+                            ", restored server.rbxl"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    "no active multi-client session".into()
+                };
+                print(cli, &serde_json::to_value(&report)?, &text);
+            }
+        }
+        return Ok(());
+    }
+
+    // Fan-out execution across every client in the active `stud multi` session
+    if let Command::Run {
+        code,
+        timeout,
+        all_clients: true,
+        ..
+    } = &cli.command
+    {
+        let code = read_code(code.as_deref())?;
+        let session = multi::load_session()
+            .ok_or("--all-clients requires an active `stud multi` session")?;
+        if session.clients.is_empty() {
+            return Err("active `stud multi` session has no connected clients".into());
+        }
+        let mut client = Client::connect()?;
+        if let Some(t) = timeout {
+            client.timeout = *t;
+        }
+        let mut results = Vec::with_capacity(session.clients.len());
+        let mut lines = Vec::with_capacity(session.clients.len());
+        for c in &session.clients {
+            let val = client.execute(&c.studio_id, "Client", &code)?;
+            let rendered = val.as_str().map(str::to_owned).unwrap_or_else(|| val.to_string());
+            lines.push(format!("client:{} ({}): {rendered}", c.index, c.player_name));
+            results.push(json!({
+                "role": format!("client:{}", c.index),
+                "player_name": c.player_name,
+                "user_id": c.user_id,
+                "studio_id": c.studio_id,
+                "result": val,
+            }));
+        }
+        print(cli, &json!({"results": results}), &lines.join("\n"));
+        return Ok(());
+    }
+
     // Parse local input before connecting, including --dry-run validation.
     let project = if let Command::Sync { target, .. } = &cli.command {
         Some(project::load(target.as_deref().unwrap_or(Path::new(".")))?)
@@ -428,11 +870,22 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         let mut lines = studios
             .iter()
             .map(|s| {
+                let sid = field(s, "id");
+                let role = multi::role_for_studio(sid);
+                let name = match &role {
+                    Some((_, label)) if field(s, "name").is_empty() => label.clone(),
+                    Some((_, label)) => format!("{} ({label})", field(s, "name")),
+                    None => field(s, "name").to_owned(),
+                };
+                let mode = if !field(s, "mode").is_empty() {
+                    field(s, "mode")
+                } else if let Some((vm, _)) = &role {
+                    vm
+                } else {
+                    ""
+                };
                 format!(
-                    "{}  {}  [{}]  {}",
-                    field(s, "id"),
-                    field(s, "name"),
-                    field(s, "mode"),
+                    "{sid}  {name}  [{mode}]  {}",
                     s.get("file")
                         .or_else(|| s.get("placeId"))
                         .map(|v| v
@@ -455,7 +908,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         ));
         print(
             cli,
-            &json!({"studios":studios,"content_folder":content}),
+            &json!({"studios":studios,"content_folder":content,"multi_session":multi::status_value()}),
             &lines.join("\n"),
         );
         return Ok(());
@@ -467,43 +920,66 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
     }
     match &cli.command {
         Command::Sync {
+            target,
             hot,
             prune,
             dry_run,
             force,
-            ..
+            watch,
+            interval,
         } => {
-            let result = sync::sync(
-                &mut client,
-                id,
-                project.as_ref().unwrap(),
-                *hot,
-                *prune,
-                *dry_run,
-                *force,
-            )?;
-            let mut text = format!(
-                "{} {} changed, {} added ({} unchanged",
-                if *dry_run { "would sync" } else { "synced" },
-                result.changed,
-                result.added,
-                result.unchanged
+            let initial = project.as_ref().unwrap();
+            let result = sync::sync(&mut client, id, initial, *hot, *prune, *dry_run, *force)?;
+            let name = field(&selected, "name");
+            print(
+                cli,
+                &serde_json::to_value(&result)?,
+                &format_sync_summary(&result, name, *hot, *dry_run),
             );
-            if result.removed > 0 {
-                text.push_str(&format!(", {} removed", result.removed));
+            if *watch {
+                let target_path = target.as_deref().unwrap_or(Path::new("."));
+                let mut last_sig = project_signature(initial);
+                if !cli.json {
+                    eprintln!("watching {} (Ctrl-C to stop)...", target_path.display());
+                }
+                loop {
+                    thread::sleep(*interval);
+                    let next = match project::load(target_path) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if cli.json {
+                                println!("{}", json!({"error": e.to_string()}));
+                            } else {
+                                eprintln!("stud watch error: {e}");
+                            }
+                            continue;
+                        }
+                    };
+                    let sig = project_signature(&next);
+                    if sig == last_sig {
+                        continue;
+                    }
+                    last_sig = sig;
+                    match sync::sync(&mut client, id, &next, *hot, *prune, *dry_run, *force) {
+                        Ok(res) => {
+                            if res.changed > 0 || res.added > 0 || res.removed > 0 || res.hot_updated > 0 {
+                                print(
+                                    cli,
+                                    &serde_json::to_value(&res)?,
+                                    &format_sync_summary(&res, name, *hot, *dry_run),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if cli.json {
+                                println!("{}", json!({"error": e.to_string()}));
+                            } else {
+                                eprintln!("stud watch sync failed: {e}");
+                            }
+                        }
+                    }
+                }
             }
-            text.push_str(&format!(
-                ") -> {} [Edit] in {}ms",
-                field(&selected, "name"),
-                result.elapsed_ms
-            ));
-            if *hot {
-                text.push_str(&format!(
-                    "; hot {} updated, {} missing",
-                    result.hot_updated, result.hot_missing
-                ));
-            }
-            print(cli, &serde_json::to_value(&result)?, &text);
         }
         Command::Play { timeout } | Command::Stop { timeout } => {
             let start = matches!(cli.command, Command::Play { .. });
@@ -515,10 +991,20 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                 &format!("{} [{mode}]", field(&selected, "name")),
             );
         }
-        Command::Run { code, vm } => {
+        Command::Run {
+            code,
+            vm,
+            timeout,
+            ..
+        } => {
             let code = read_code(code.as_deref())?;
+            if let Some(t) = timeout {
+                client.timeout = *t;
+            }
             let vm = if let Some(vm) = vm {
                 vm.name()
+            } else if let Some((role_vm, _)) = multi::role_for_studio(id) {
+                role_vm
             } else {
                 let state = state(&mut client, id)?;
                 if available(&state, "Client") {
@@ -532,18 +1018,21 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             let result = client.execute(id, vm, &code)?;
             print(cli, &result, result.as_str().unwrap_or(&result.to_string()));
         }
-        Command::Logs { lines, errors } => {
+        Command::Input { action } => {
+            let (val, text) = input::run(&mut client, id, action)?;
+            print(cli, &val, &text);
+        }
+        Command::Logs {
+            lines,
+            errors,
+            follow,
+            interval,
+        } => {
             let value = payload(&client.call("get_console_output", json!({"studio_id":id}))?);
-            let mut output = log_lines(&value);
-            if *errors {
-                output.retain(|s| {
-                    let s = s.to_lowercase();
-                    ["error", "stack", "[port-error]", "warn"]
-                        .iter()
-                        .any(|needle| s.contains(needle))
-                });
-            }
-            let output = output
+            let all_raw = log_lines(&value);
+            let mut seen_count = all_raw.len();
+            let filtered = filter_log_lines(all_raw, *errors);
+            let tail = filtered
                 .into_iter()
                 .rev()
                 .take(*lines)
@@ -551,9 +1040,36 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                 .into_iter()
                 .rev()
                 .collect::<Vec<_>>();
-            print(cli, &json!({"lines":output}), &output.join("\n"));
+            print(cli, &json!({"lines":tail}), &tail.join("\n"));
+            if *follow {
+                loop {
+                    thread::sleep(*interval);
+                    let next_val =
+                        payload(&client.call("get_console_output", json!({"studio_id":id}))?);
+                    let next_raw = log_lines(&next_val);
+                    if next_raw.len() < seen_count {
+                        // Studio log buffer rolled or cleared
+                        seen_count = 0;
+                    }
+                    if next_raw.len() > seen_count {
+                        let delta = filter_log_lines(next_raw[seen_count..].to_vec(), *errors);
+                        seen_count = next_raw.len();
+                        if !delta.is_empty() {
+                            print(cli, &json!({"lines": delta}), &delta.join("\n"));
+                        }
+                    }
+                }
+            }
         }
-        Command::Snap { output, pos, look } => {
+        Command::Snap {
+            output,
+            pos,
+            look,
+            timeout,
+        } => {
+            if let Some(t) = timeout {
+                client.timeout = *t;
+            }
             let mut args = json!({"studio_id":id,"capture_id":"stud"});
             if let (Some(pos), Some(look)) = (pos, look) {
                 args["camera_position"] = json!(pos);
@@ -582,6 +1098,19 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                 ),
             );
         }
+        Command::Mute { state } => {
+            let muted = matches!(state, ToggleState::On);
+            let res = multi::set_studio_mute(&mut client, id, muted)?;
+            print(
+                cli,
+                &json!({"studio_id": id, "muted": muted, "result": res}),
+                &format!(
+                    "{}: audio {}",
+                    field(&selected, "name"),
+                    if muted { "muted" } else { "unmuted" }
+                ),
+            );
+        }
         Command::Save { notes } => {
             let mut args = json!({"studio_id":id});
             if let Some(notes) = notes {
@@ -603,7 +1132,13 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             };
             print(cli, &result, &message);
         }
-        Command::Ls | Command::Stage { .. } | Command::Build { .. } | Command::Publish(_) => {
+        Command::Ls
+        | Command::Doctor
+        | Command::Stage { .. }
+        | Command::Build { .. }
+        | Command::Publish(_)
+        | Command::Open { .. }
+        | Command::Multi { .. } => {
             unreachable!()
         }
     }

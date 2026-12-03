@@ -3,154 +3,165 @@
 
 # stud
 
-A standalone CLI to sync projects with Roblox Studio, build place files, publish via Open Cloud, stage local assets, and automate playtests — without Rojo or custom Studio plugins.
+A standalone CLI to sync projects with Roblox Studio, build place files, publish via Open Cloud, stage local assets, and run solo or multi-client automated playtests — without Rojo or custom Studio plugins.
 
 </div>
 
 ## Features
 
-- **Live project sync (`sync`)** — Diffs Rojo-compatible project trees directly against Roblox Studio's Edit DataModel over Studio's built-in MCP server, with `--dry-run`, `--prune`, `--force`, and `--hot` playtest source updates.
+- **Live project sync (`sync`, `sync --watch`)** — Diffs Rojo-compatible project trees directly against Roblox Studio's Edit DataModel over Studio's built-in MCP server, with `--dry-run`, `--prune`, `--force`, `--hot`, and `--watch` live auto-sync.
+- **Multi-client local Server + N Players (`multi`)** — Spins up a real local Roblox Server + N connected Client Studios (`Player1`..`PlayerN`) with first-class role addressing (`-s server`, `-s client:1`, `-s client:2`, `stud run --all-clients`) and optional `--silent` background desktop execution on Windows.
+- **Native input & audio control (`input`, `mute`, `open`)** — Send mouse clicks, drags, scrolls, keyboard presses, text input, and gamepad buttons directly from the CLI, toggle Studio audio mute, or launch places silently in the background.
 - **Standalone place builds (`build`)** — Compiles projects into binary `.rbxl` or XML `.rbxlx` place files in pure Rust, with no Studio or Rojo required.
 - **Open Cloud publishing (`publish`)** — Builds and uploads projects or prebuilt place files to Roblox Open Cloud, with optional `--saved` uploads and `--restart-servers`.
 - **Local asset staging (`stage`)** — Hardlinks local asset folders into Studio's content directory as `rbxasset://<namespace>/...` for instant local iteration.
-- **Playtest & inspection (`play`, `stop`, `run`, `logs`, `snap`, `save`)** — Start and stop playtests, run Luau snippets or files against Edit/Client/Server VMs, tail output logs, capture PNG/JPEG viewport screenshots, and save places.
+- **Inspection & diagnostics (`ls`, `doctor`, `play`, `stop`, `run`, `logs`, `snap`, `save`)** — Run Luau snippets or files against Edit/Client/Server VMs, tail or `--follow` logs, capture PNG/JPEG frames, and check local tooling health.
 - **Automation-friendly (`--json`)** — Every command supports `--json` for structured output and exits nonzero on failure.
 
 ## Prerequisites
 
-- **Rust** toolchain (`cargo`) to build and install `stud`.
-- **Windows + Roblox Studio** with Studio's built-in [MCP server enabled](https://create.roblox.com/docs/studio/mcp) for live Studio commands (`ls`, `sync`, `stage`, `play`, `stop`, `run`, `logs`, `snap`, `save`).
-- `stud build` and `stud publish` run standalone without an open Studio session.
+- **Windows or macOS + Roblox Studio** with Studio's built-in [MCP server enabled](https://create.roblox.com/docs/studio/mcp) for live Studio commands.
+- `stud build` and `stud publish` run standalone on **Windows, macOS, and Linux** without an open Studio session.
 
 ## Installation
 
-Install directly from GitHub:
+### Rokit (recommended for Roblox projects)
 
-```powershell
+```bash
+rokit add 3xjn/stud
+```
+
+### Prebuilt binaries (GitHub Releases)
+
+Download the archive for your platform from [Releases](https://github.com/3xjn/stud/releases/latest) (`windows-x86_64`, `macos-aarch64`, `macos-x86_64`, `linux-x86_64`), or on macOS/Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/3xjn/stud/main/install.sh | sh
+```
+
+### Cargo / Cargo Binstall
+
+```bash
+cargo binstall --git https://github.com/3xjn/stud stud
+# or compile from source:
 cargo install --git https://github.com/3xjn/stud --bin stud
 ```
 
-Or from a local clone:
+Verify Studio discovery and health:
 
-```powershell
-cargo install --path . --bin stud
-```
-
-Verify Studio discovery:
-
-```powershell
+```bash
+stud doctor
 stud ls
 ```
 
-`stud` discovers `StudioMCP.exe` and Studio's `content` directory automatically on Windows.
+`stud` discovers `StudioMCP`, `RobloxStudio`, and Studio's `content` directory automatically on Windows and macOS.
 
 ## Quickstart
 
-Open a place in Roblox Studio, then run from your project directory:
+Open a place in Roblox Studio (or run `stud open . --wait`), then:
 
-```powershell
+```bash
 stud ls
 stud sync --dry-run
 stud sync
-stud stage .\assets --ns mygame
+stud stage ./assets --ns mygame
 stud play
+stud input key Space
 stud logs --errors -n 30
-stud snap -o .\frames\preview.png
+stud snap -o ./frames/preview.png
 stud stop
 ```
 
+### Multi-client testing (1 Server + N Clients)
+
+Launch a real local RakNet server and N connected clients from your project or `.rbxl`:
+
+```bash
+# Start 1 Server + 2 Clients silently on an isolated Windows desktop (muted, zero window popups)
+stud multi start . --clients 2 --silent
+
+# Inspect active session & roles
+stud multi status
+
+# Run Luau independently on Server, Player1, Player2, or all clients at once
+stud -s server run 'return #game:GetService("Players"):GetPlayers()'
+stud -s client:1 run 'return game:GetService("Players").LocalPlayer.Name'
+stud -s client:2 input click --path LocalPlayer.PlayerGui.ShopGui.BuyBtn
+stud run --all-clients 'return game:GetService("Players").LocalPlayer.Name'
+
+# Capture frames & logs from any role
+stud -s client:1 snap -o ./frames/p1.png
+stud -s server logs --errors -n 30
+
+# Hot-add a 3rd player mid-session
+stud multi add --count 1
+
+# Cleanly terminate all Server + Client Studios and restore server.rbxl
+stud multi stop
+```
+
+> **How `--silent` works on Windows:** `stud` creates a dedicated hidden Win32 Desktop object (`WinSta0\stud-...`) via `CreateDesktopW` and attaches spawned Studio processes to it while muting Studio audio (`AppConfiguration/ToggleAudio`). Spawned Studios get a full GPU desktop (so `stud snap` and `stud input` work normally) without popping up windows or stealing focus on your main desktop.
+
 ### Selecting a Studio window
 
-Pass `-s <id|name|file>` (or `--studio`) to target a specific window. When only one Studio window is open, `stud` selects it automatically. When multiple windows are open, `stud` matches the current directory name against open window names and fails if the match is ambiguous.
+Pass `-s <id|name|file|role>` (or `--studio`) to target a specific window:
+- Multi-client roles: `server` (or `srv`), `client:1` / `c1` / `p1` / `player1`, `client:2` / `c2` / `p2`, ...
+- Standard windows: exact Studio UUID, or case-insensitive substring of window name/file.
+- When only one Studio window is open, `stud` selects it automatically.
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `stud ls` | List connected Studio windows and the active content directory |
-| `stud sync [target]` | Sync a project file or directory into Studio's Edit DataModel |
+| `stud ls` | List connected Studio windows, multi-client roles, and content directory |
+| `stud doctor` | Check Studio, StudioMCP, desktop mode, Open Cloud key, and multi-session health |
+| `stud sync [target]` | Sync a project into Studio (`--watch`, `--hot`, `--prune`, `--dry-run`, `--force`) |
 | `stud build [target] -o <file>` | Build a `.rbxl` or `.rbxlx` place file without Studio |
 | `stud publish [target]` | Build and publish a project or prebuilt place via Open Cloud |
 | `stud stage <dir> --ns <name>` | Stage local assets as `rbxasset://<name>/...` |
-| `stud play [--timeout 15s]` | Start a playtest and wait for a live DataModel |
-| `stud stop [--timeout 15s]` | Stop a playtest and wait for Edit mode |
-| `stud run [code\|file\|-]` | Execute inline Luau, a `.lua`/`.luau` file, or stdin |
-| `stud logs [-n 30] [--errors]` | Tail Studio output logs |
-| `stud snap -o <file>` | Capture the Studio viewport as PNG or JPEG |
+| `stud open [target]` | Open a place or project in Studio (`--silent`, `--mute`, `--wait`) |
+| `stud multi <start\|add\|status\|stop>` | Manage local 1-Server + N-Client multiplayer test sessions |
+| `stud play [--timeout 15s]` | Start a solo playtest and wait for a live DataModel |
+| `stud stop [--timeout 15s]` | Stop a solo playtest and wait for Edit mode |
+| `stud run [code\|file\|-]` | Execute inline Luau, a `.lua`/`.luau` file, or stdin (`--vm`, `--timeout`, `--all-clients`) |
+| `stud input <click\|move\|scroll\|drag\|key\|type\|batch>` | Send mouse, keyboard, or gamepad inputs to a live Client playtest |
+| `stud logs [-n 30] [--errors] [-f]` | Tail or follow (`--follow`) Studio output logs |
+| `stud snap -o <file>` | Capture the Studio viewport as PNG or JPEG (`--pos`, `--look`, `--timeout`) |
+| `stud mute [on\|off]` | Mute or unmute Studio audio idempotently |
 | `stud save [--notes "..."]` | Save the open place without publishing |
 
 Run `stud <command> --help` for full options.
 
-### Sync a project
+### Sync & watch a project
 
-`stud sync` automatically picks `default.project.json`, or a sole `*.project.json` in the current directory. Pass a path explicitly if you have multiple project files:
+`stud sync` picks `default.project.json`, or a sole `*.project.json` in the current directory:
 
-```powershell
+```bash
 stud sync
-stud sync .\game.project.json
-stud sync --dry-run
+stud sync ./game.project.json --watch
 stud sync --prune --dry-run
 stud sync --hot
 ```
 
 - **Project format:** Supports Rojo-compatible project trees, `init` script directories, `.meta.json`, JSON modules, model JSON, text values, and typed properties. A plain directory without a project file maps under `ReplicatedStorage.<directory-name>`.
 - **Live diffing:** Compares against Studio on every run, catching manual source and property edits made inside Studio.
-- **Pruning:** Unknown instances in Studio are kept by default; pass `--prune` to remove them (`ignoreUnknownInstances` is always respected). Pass `--force` to reapply all mapped instances and properties.
-- **Hot updates (`--hot`):** During a playtest, `--hot` also updates script sources in available Client and Server DataModels (including client `PlayerScripts`). It does **not** reload cached `require()` results or restart running scripts; use a runtime reload hook or restart the playtest when state needs reinitialization.
-
-### Build a place file
-
-```powershell
-stud build -o game.rbxl
-stud build .\game.project.json -o game.rbxlx
-```
-
-The output format is inferred from the file extension: `.rbxl` for binary or `.rbxlx` for XML.
+- **Hot updates (`--hot`):** During a playtest, `--hot` also updates script sources in available Client and Server DataModels (including client `PlayerScripts`).
 
 ### Publish via Open Cloud
 
-```powershell
+```bash
 stud publish --place-id 123456 --saved
 stud publish --place-id 123456
 stud publish game.rbxl --place-id 123456 --restart-servers
 ```
 
-- **Target:** Builds a project in memory or uploads an existing `.rbxl`/`.rbxlx` file.
-- **Place & Universe IDs:** `--place-id` overrides project metadata (`placeId` or a single `servePlaceIds` entry) and the connected Studio window. `--universe-id` overrides project metadata (`universeId` or `gameId`) and automatic Open Cloud lookup.
-- **API key:** Requires an Open Cloud key with `universe-places:write` scope (see [Roblox place publishing](https://create.roblox.com/docs/cloud/guides/usage-place-publishing) and [Open Cloud scopes](https://create.roblox.com/docs/cloud/reference/scopes)). `stud` checks, in order:
-  1. `--key-file <PATH>`
-  2. `--api-key-env <NAME>`
-  3. `ROBLOX_OPEN_CLOUD_API_KEY`, `STUD_API_KEY`, or `ROBLOX_API_KEY`
-  4. `STUD_API_KEY_FILE`
-  5. `.roblox-opencloud-key` or `.stud-key` in the project directory or Git root
-  6. `~/.config/stud/opencloud_key`, `~/.roblox_opencloud_key.txt`, or a project-scoped `~/.roblox_<slug>_opencloud_key.txt`
-- **Publish mode:** Publishes live by default. Pass `--saved` to upload a saved version without publishing, or `--restart-servers` to restart active servers after a live publish.
-
-### Stage local assets
-
-```powershell
-stud stage .\assets --ns mygame --clean
-```
-
-Files are mapped to `rbxasset://mygame/...` using hardlinks (falling back to copies across volumes). `--clean` removes stale files only inside that namespace.
-
-> **Note:** Staged assets are local to your Studio installation and hardlinked files reflect later writes to their source. Upload assets to Roblox before shipping a published experience.
-
-### Run Luau, read logs, capture frames, and save
-
-```powershell
-stud run 'return game.PlaceId' --vm edit
-stud run .\probes\frame-time.luau --vm client
-'return workspace.CurrentCamera.ViewportSize' | stud run -
-stud logs -n 50 --errors
-stud snap -o .\frames\angle.jpg --pos 0,10,20 --look 0,0,0
-stud save --notes "checkpoint"
-stud --json ls
-```
-
-- `stud run` defaults to `client` during Play and `edit` otherwise (or `server` for server-only sessions).
-- `stud snap` converts captures to PNG or JPEG based on the output extension and supports optional paired `--pos x,y,z --look x,y,z` camera overrides.
-- `stud save` writes the open place locally without publishing.
+API key resolution order (requires `universe-places:write`):
+1. `--key-file <PATH>`
+2. `--api-key-env <NAME>`
+3. `ROBLOX_OPEN_CLOUD_API_KEY`, `STUD_API_KEY`, or `ROBLOX_API_KEY`
+4. `STUD_API_KEY_FILE`
+5. `.roblox-opencloud-key` or `.stud-key` in the project directory or Git root
+6. `~/.config/stud/opencloud_key`, `~/.roblox_opencloud_key.txt`, or `~/.roblox_<slug>_opencloud_key.txt`
 
 ## Environment Variables
 
@@ -158,15 +169,18 @@ stud --json ls
 | --- | --- |
 | `ROBLOX_OPEN_CLOUD_API_KEY` | Default Open Cloud API key for `stud publish` (also checks `STUD_API_KEY`, `ROBLOX_API_KEY`) |
 | `STUD_API_KEY_FILE` | Path to a file containing the Open Cloud API key |
-| `STUD_MCP_BIN` | Override path to `StudioMCP.exe` |
+| `STUD_MCP_BIN` | Override path to `StudioMCP` binary |
+| `STUD_STUDIO_BIN` | Override path to `RobloxStudio` binary |
 | `STUD_CONTENT_DIR` | Override path to Roblox Studio's `content` directory |
-| `STUD_RPC_TIMEOUT_MS` | RPC timeout in milliseconds (default: `30000`) |
+| `STUD_SERVER_RBXL` | Override local test server place file path (`server.rbxl`) |
+| `STUD_MULTI_SESSION_FILE` | Override `stud multi` session state file path |
+| `STUD_RPC_TIMEOUT_MS` | Default RPC timeout in milliseconds (default: `30000`) |
 
 ## Development
 
-```powershell
+```bash
 cargo test
 cargo build --release --bin stud
 ```
 
-Integration tests run against `stud-mock`, an isolated JSON-RPC stdio mock peer that never connects to a live Roblox Studio window. Build tests decode generated `.rbxl` and `.rbxlx` files, and Open Cloud publish tests run against local HTTP servers.
+Integration tests run against `stud-mock`, an isolated JSON-RPC stdio mock peer that never contacts a live Roblox Studio window. Build tests decode generated `.rbxl` and `.rbxlx` files, and Open Cloud publish tests run against local HTTP servers.
