@@ -3,7 +3,7 @@
 
 # stud
 
-A standalone CLI to sync projects with Roblox Studio, build place files, publish via Open Cloud, stage local assets, and run solo or multi-client automated playtests — without Rojo or custom Studio plugins.
+A standalone CLI to sync projects with Roblox Studio, build place files, upload assets and publish places via Open Cloud, stage local assets, and run solo or multi-client automated playtests — without Rojo or custom Studio plugins.
 
 </div>
 
@@ -14,6 +14,7 @@ A standalone CLI to sync projects with Roblox Studio, build place files, publish
 - **Native input & audio control (`input`, `mute`, `open`)** — Send mouse clicks, drags, scrolls, keyboard presses, text input, and gamepad buttons directly from the CLI, toggle Studio audio mute, or launch places silently in the background.
 - **Standalone place builds (`build`)** — Compiles projects into binary `.rbxl` or XML `.rbxlx` place files in pure Rust, with no Studio or Rojo required.
 - **Open Cloud publishing (`publish`)** — Builds and uploads projects or prebuilt place files to Roblox Open Cloud, with optional `--saved` uploads and `--restart-servers`.
+- **Open Cloud asset uploads (`upload`)** — Uploads individual files or entire asset directories (images, audio, FBX/GLB/RBXM models) via Roblox Open Cloud Assets API v1 with SHA-256 deduplication, resumable `cloud-assets.json` ledger checkpointing, rate pacing/retries, in-place `--update`, and `--luau` manifest generation.
 - **Local asset staging (`stage`)** — Hardlinks local asset folders into Studio's content directory as `rbxasset://<namespace>/...` for instant local iteration.
 - **Inspection & diagnostics (`ls`, `doctor`, `play`, `stop`, `run`, `logs`, `snap`, `save`)** — Run Luau snippets or files against Edit/Client/Server VMs, tail or `--follow` logs, capture PNG/JPEG frames, and check local tooling health.
 - **Automation-friendly (`--json`)** — Every command supports `--json` for structured output and exits nonzero on failure.
@@ -21,7 +22,7 @@ A standalone CLI to sync projects with Roblox Studio, build place files, publish
 ## Prerequisites
 
 - **Windows or macOS + Roblox Studio** with Studio's built-in [MCP server enabled](https://create.roblox.com/docs/studio/mcp) for live Studio commands.
-- `stud build` and `stud publish` run standalone on **Windows, macOS, and Linux** without an open Studio session.
+- `stud build`, `stud publish`, and `stud upload` run standalone on **Windows, macOS, and Linux** without an open Studio session.
 
 ## Installation
 
@@ -118,6 +119,7 @@ Pass `-s <id|name|file|role>` (or `--studio`) to target a specific window:
 | `stud sync [target]` | Sync a project into Studio (`--watch`, `--hot`, `--prune`, `--dry-run`, `--force`) |
 | `stud build [target] -o <file>` | Build a `.rbxl` or `.rbxlx` place file without Studio |
 | `stud publish [target]` | Build and publish a project or prebuilt place via Open Cloud |
+| `stud upload <file\|dir>` | Upload images, audio, or 3D models via Open Cloud Assets API (`--ledger`, `--luau`, `--update`, `--dry-run`) |
 | `stud stage <dir> --ns <name>` | Stage local assets as `rbxasset://<name>/...` |
 | `stud open [target]` | Open a place or project in Studio (`--silent`, `--mute`, `--wait`) |
 | `stud multi <start\|add\|status\|stop>` | Manage local 1-Server + N-Client multiplayer test sessions |
@@ -155,7 +157,7 @@ stud publish --place-id 123456
 stud publish game.rbxl --place-id 123456 --restart-servers
 ```
 
-API key resolution order (requires `universe-places:write`):
+API key resolution order (requires `universe-places:write` for `publish`, `asset:read` + `asset:write` for `upload`):
 1. `--key-file <PATH>`
 2. `--api-key-env <NAME>`
 3. `ROBLOX_OPEN_CLOUD_API_KEY`, `STUD_API_KEY`, or `ROBLOX_API_KEY`
@@ -163,11 +165,35 @@ API key resolution order (requires `universe-places:write`):
 5. `.roblox-opencloud-key` or `.stud-key` in the project directory or Git root
 6. `~/.config/stud/opencloud_key`, `~/.roblox_opencloud_key.txt`, or `~/.roblox_<slug>_opencloud_key.txt`
 
+### Upload assets via Open Cloud
+
+Upload single files or entire asset directories (`.png`, `.jpg`, `.bmp`, `.tga`, `.ogg`, `.mp3`, `.wav`, `.flac`, `.fbx`, `.glb`, `.gltf`, `.rbxm`, `.rbxmx`) using Roblox Open Cloud Assets API v1:
+
+```bash
+# Single image upload (returns rbxassetid://<id> directly)
+stud upload ./assets/hero.png --user-id 123456 --name "Hero Icon"
+
+# Update an existing asset in-place via PATCH
+stud upload ./assets/hero.png --update 987654321
+
+# Batch upload a directory with SHA-256 dedup, resumable cloud-assets.json ledger, and Luau manifest
+stud upload ./assets --group-id 521478388 --dry-run
+stud upload ./assets --group-id 521478388 --luau ./src/Assets.luau
+
+# Filter by extension or cap uploads per run
+stud upload ./assets --group-id 521478388 --only-ext png,ogg --limit 25 --rpm 55 --jobs 4
+```
+
+- **SHA-256 deduplication & resumable ledger:** Directory uploads default to `./cloud-assets.json` (compatible with `hoist` and `sentinel` v1 ledgers). Identical files upload once and share one `rbxassetid://` URI across all path aliases; in-flight `operations/...` paths are checkpointed before polling so interrupted runs resume cleanly without creating duplicates.
+- **Direct usable Image IDs:** Image files default to `"assetType": "Image"` so the returned `rbxassetid://` works directly in `ImageLabel.Image` / `Decal.Texture` / `SurfaceAppearance` (pass `--asset-type decal` if you explicitly want a Decal wrapper).
+- **Luau manifest (`--luau`):** Generates a deterministic `--!optimize 2` Luau table mapping forward-slash relative paths to `rbxassetid://<id>`.
+
 ## Environment Variables
 
 | Variable | Purpose |
 | --- | --- |
-| `ROBLOX_OPEN_CLOUD_API_KEY` | Default Open Cloud API key for `stud publish` (also checks `STUD_API_KEY`, `ROBLOX_API_KEY`) |
+| `ROBLOX_OPEN_CLOUD_API_KEY` | Default Open Cloud API key for `stud publish` / `stud upload` (also checks `STUD_API_KEY`, `ROBLOX_API_KEY`) |
+| `ROBLOX_USER_ID` / `ROBLOX_GROUP_ID` | Default creator ID for `stud upload` (also checks `STUD_USER_ID`, `STUD_GROUP_ID`) |
 | `STUD_API_KEY_FILE` | Path to a file containing the Open Cloud API key |
 | `STUD_MCP_BIN` | Override path to `StudioMCP` binary |
 | `STUD_STUDIO_BIN` | Override path to `RobloxStudio` binary |

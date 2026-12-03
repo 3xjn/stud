@@ -1,6 +1,6 @@
 ---
 name: stud
-description: Sync Roblox projects, build/publish places natively via Open Cloud, stage local rbxasset assets, run solo or multi-client (1 Server + N Clients) playtests, send mouse/keyboard/gamepad input, inspect logs, and capture frames through the standalone stud CLI. Use for Studio and Open Cloud workflows without Rojo or curl.
+description: Sync Roblox projects, build/publish places and upload assets natively via Open Cloud, stage local rbxasset assets, run solo or multi-client (1 Server + N Clients) playtests, send mouse/keyboard/gamepad input, inspect logs, and capture frames through the standalone stud CLI. Use for Studio and Open Cloud workflows without Rojo or curl.
 ---
 # stud
 Run `stud` directly from PATH. Use `stud <command> --help` for flags.
@@ -16,6 +16,7 @@ Run `stud` directly from PATH. Use `stud <command> --help` for flags.
   - **NEVER pass `--restart-servers` unless the user explicitly asks to force-restart live servers.** Force-restarting live servers kicks active players mid-session and loses their unsaved progress; let new servers pick up updates naturally.
   - `--place-id` defaults to `"placeId"` in `.project.json` or the matching open Studio's `placeId`; `--universe-id` is resolved automatically via Open Cloud when omitted.
   - Credentials resolve automatically without exposing secrets in argv: `--key-file`, `--api-key-env`, `ROBLOX_OPEN_CLOUD_API_KEY` / `STUD_API_KEY` / `ROBLOX_API_KEY`, `.roblox-opencloud-key` / `.stud-key`, or project-scoped `~/.roblox_<slug>_opencloud_key.txt`.
+- `stud upload <file|dir> (--user-id <ID> | --group-id <ID>) [--dry-run] [--ledger cloud-assets.json] [--luau src/Assets.luau] [--update <ASSET_ID>] [--only-ext png,ogg] [--limit N]` uploads images (`.png`/`.jpg`/`.bmp`/`.tga`), audio (`.ogg`/`.mp3`/`.wav`/`.flac`), and 3D models (`.fbx`/`.glb`/`.gltf`/`.rbxm`/`.rbxmx`) via Roblox Open Cloud Assets API v1 with SHA-256 deduplication, resumable `pending_operations` checkpointing, rate pacing (`--rpm 55 --jobs 4`), and `--!optimize 2` Luau manifest output. Upload only when explicitly requested by the user.
 - Build offline place artifacts without Studio or Rojo using `stud build [project.project.json|directory] -o <out.rbxl|.rbxlx>`.
 - Stage local assets with `stud stage <source-dir> --ns <name> [--clean]`, giving `rbxasset://<name>/...`.
 - Use `stud play --timeout 15s` and `stud stop --timeout 15s` for solo Play/Edit transitions.

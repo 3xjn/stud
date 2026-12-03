@@ -4,7 +4,7 @@ use crate::{
     mcp_client::{self, payload, Client},
     multi,
     place::{self, Format},
-    project, publish, stage, sync, Result,
+    project, publish, stage, sync, upload, Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -729,6 +729,11 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         print(cli, &serde_json::to_value(&result)?, &result.to_string());
         return Ok(());
     }
+    if let Command::Upload(args) = &cli.command {
+        let result = upload::upload(args)?;
+        print(cli, &serde_json::to_value(&result)?, &result.to_string());
+        return Ok(());
+    }
     if let Command::Stage { source, ns, clean } = &cli.command {
         let result = stage::stage(source, ns, *clean)?;
         print(
@@ -1137,6 +1142,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         | Command::Stage { .. }
         | Command::Build { .. }
         | Command::Publish(_)
+        | Command::Upload(_)
         | Command::Open { .. }
         | Command::Multi { .. } => {
             unreachable!()

@@ -102,18 +102,16 @@ pub(crate) fn publish(args: &PublishArgs, studio: Option<&str>) -> Result<Publis
         let (bytes, instances) = place::encode(project.as_ref().unwrap(), format)?;
         (format, bytes, Some(instances))
     };
-    let key = discover_key(args, &directory, project_name)?;
+    let key = discover_key_opts(
+        args.key_file.as_deref(),
+        args.api_key_env.as_deref(),
+        &directory,
+        project_name,
+    )?;
     let mut header = HeaderValue::from_str(&key)
         .map_err(|_| "Open Cloud API key contains invalid header characters")?;
     header.set_sensitive(true);
-    let base = match env::var("STUD_OPEN_CLOUD_BASE_URL") {
-        Ok(base) => base,
-        Err(env::VarError::NotPresent) => "https://apis.roblox.com".into(),
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("STUD_OPEN_CLOUD_BASE_URL is not valid text".into())
-        }
-    };
-    let base = base.trim_end_matches('/');
+    let base = open_cloud_base_url()?;
     let agent: Agent = Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
@@ -183,15 +181,38 @@ fn studio_place_id(
         .filter(|&id| id > 0)
 }
 
-fn discover_key(
-    args: &PublishArgs,
+pub(crate) fn open_cloud_base_url() -> Result<String> {
+    let base = match env::var("STUD_OPEN_CLOUD_BASE_URL") {
+        Ok(base) => base,
+        Err(env::VarError::NotPresent) => "https://apis.roblox.com".into(),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("STUD_OPEN_CLOUD_BASE_URL is not valid text".into())
+        }
+    };
+    let base = base.trim().trim_end_matches('/').to_owned();
+    if !(base.starts_with("https://") || base.starts_with("http://"))
+        || base.contains('@')
+        || base.contains('?')
+        || base.contains('#')
+    {
+        return Err(
+            "STUD_OPEN_CLOUD_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment"
+                .into(),
+        );
+    }
+    Ok(base)
+}
+
+pub(crate) fn discover_key_opts(
+    key_file: Option<&Path>,
+    api_key_env: Option<&str>,
     directory: &Path,
     project_name: Option<&str>,
 ) -> Result<String> {
-    if let Some(file) = &args.key_file {
+    if let Some(file) = key_file {
         return read_key(file);
     }
-    if let Some(name) = &args.api_key_env {
+    if let Some(name) = api_key_env {
         let key = env::var(name)
             .map_err(|_| format!("API key environment variable {name} is missing or unreadable"))?;
         return trim_key(&key)
@@ -358,38 +379,49 @@ fn check_response(
     }
     let mut error = format!("Open Cloud {action}: HTTP {}", status.as_u16());
     if let Some(value) = read_json(response.body_mut()) {
-        let message = value
-            .get("message")
-            .or_else(|| value.get("Message"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                value["errors"]
-                    .as_array()?
-                    .iter()
-                    .find_map(|error| error["message"].as_str())
-            });
-        if let Some(message) = message {
-            let message = message.replace(key, "[redacted]");
-            let message = message
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .replace(key, "[redacted]");
-            let mut chars = message.chars();
-            let preview = chars.by_ref().take(512).collect::<String>();
-            if !preview.is_empty() {
-                error.push_str(": ");
-                error.push_str(&preview);
-                if chars.next().is_some() {
-                    error.push('…');
-                }
-            }
+        if let Some(preview) = extract_error_preview(&value, key) {
+            error.push_str(": ");
+            error.push_str(&preview);
         }
     }
     Err(error.into())
 }
 
-fn read_json(body: &mut Body) -> Option<Value> {
+pub(crate) fn extract_error_preview(value: &Value, key: &str) -> Option<String> {
+    let message = value
+        .get("message")
+        .or_else(|| value.get("Message"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("error")
+                .and_then(|err| err.get("message"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            value["errors"]
+                .as_array()?
+                .iter()
+                .find_map(|error| error["message"].as_str())
+        })?;
+    let message = message
+        .replace(key, "[redacted]")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(key, "[redacted]");
+    let mut chars = message.chars();
+    let mut preview = chars.by_ref().take(512).collect::<String>();
+    if preview.is_empty() {
+        return None;
+    }
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    Some(preview)
+}
+
+pub(crate) fn read_json(body: &mut Body) -> Option<Value> {
     let mut bytes = Vec::new();
     body.as_reader()
         .take(MAX_RESPONSE_BYTES + 1)

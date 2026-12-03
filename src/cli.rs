@@ -47,6 +47,8 @@ pub enum Command {
     },
     /// Publish a project or prebuilt place via Roblox Open Cloud.
     Publish(PublishArgs),
+    /// Upload images, audio, or 3D models via Roblox Open Cloud Assets API.
+    Upload(UploadArgs),
     /// Stage local assets as rbxasset://<namespace>/... .
     Stage {
         source: PathBuf,
@@ -295,6 +297,87 @@ pub struct PublishArgs {
     /// Restart active servers after a live publish.
     #[arg(long)]
     pub restart_servers: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum UploadAssetType {
+    Image,
+    Decal,
+    Audio,
+    Model,
+    Animation,
+}
+
+impl UploadAssetType {
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Decal => "Decal",
+            Self::Audio => "Audio",
+            Self::Model => "Model",
+            Self::Animation => "Animation",
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct UploadArgs {
+    /// Asset file or directory to upload (png, jpg, bmp, tga, ogg, mp3, wav, flac, fbx, glb, gltf, rbxm, rbxmx).
+    pub target: PathBuf,
+    /// Creator Roblox user ID (or set ROBLOX_USER_ID / STUD_USER_ID).
+    #[arg(long, conflicts_with = "group_id")]
+    pub user_id: Option<u64>,
+    /// Creator Roblox group ID (or set ROBLOX_GROUP_ID / STUD_GROUP_ID).
+    #[arg(long, conflicts_with = "user_id")]
+    pub group_id: Option<u64>,
+    /// SHA-256 cloud ledger JSON file (defaults to cloud-assets.json for directory uploads).
+    #[arg(long, conflicts_with = "no_ledger")]
+    pub ledger: Option<PathBuf>,
+    /// Disable reading and writing a SHA-256 ledger file.
+    #[arg(long, conflicts_with = "ledger")]
+    pub no_ledger: bool,
+    /// Write a `--!optimize 2` Luau asset manifest mapping relative paths to rbxassetid:// URIs.
+    #[arg(long)]
+    pub luau: Option<PathBuf>,
+    /// Update an existing asset ID in-place via PATCH (single file target only).
+    #[arg(long)]
+    pub update: Option<u64>,
+    /// Override the detected Roblox Open Cloud assetType (Image, Decal, Audio, Model, Animation).
+    #[arg(long, value_enum)]
+    pub asset_type: Option<UploadAssetType>,
+    /// Custom asset display name (single file only; max 50 chars).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Display name prefix for uploaded assets (truncated to 50 chars total).
+    #[arg(long, default_value = "")]
+    pub prefix: String,
+    /// Custom asset description (defaults to "SHA-256 <hash>").
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Expected Robux creation price (optional; omitted when unset).
+    #[arg(long)]
+    pub expected_price: Option<u64>,
+    /// Comma-separated extension filter for directory uploads (e.g. png,ogg).
+    #[arg(long)]
+    pub only_ext: Option<String>,
+    /// Maximum number of new unique assets to upload in this run.
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Concurrent upload worker threads.
+    #[arg(long, default_value_t = 4)]
+    pub jobs: usize,
+    /// Maximum Open Cloud HTTP requests per minute across workers.
+    #[arg(long, default_value_t = 55)]
+    pub rpm: u32,
+    /// Scan, hash, and check the ledger without calling Open Cloud.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Environment variable containing the Open Cloud API key.
+    #[arg(long)]
+    pub api_key_env: Option<String>,
+    /// File containing the Open Cloud API key.
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]

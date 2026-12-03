@@ -1547,3 +1547,492 @@ fn win32_arg_quoting_handles_spaces_and_quotes() {
         r#""say \"hi\"""#
     );
 }
+
+fn mock_cloud_with_headers(
+    responses: Vec<(&'static str, Vec<(&'static str, &'static str)>, String)>,
+) -> (String, thread::JoinHandle<Vec<CloudRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        responses
+            .into_iter()
+            .map(|(status, extra_headers, response)| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut headers = BTreeMap::new();
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = header.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                let length = headers
+                    .get("content-length")
+                    .map_or(0, |n| n.parse().unwrap());
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mut head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    response.len()
+                );
+                for (k, v) in extra_headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(response.as_bytes()).unwrap();
+                CloudRequest {
+                    line: line.trim().to_owned(),
+                    headers,
+                    body,
+                }
+            })
+            .collect()
+    });
+    (format!("http://{address}"), thread)
+}
+
+fn upload_command(f: &Fixture, url: &str) -> Command {
+    let mut command = cloud_command(f, url);
+    command
+        .env("STUD_UPLOAD_POLL_MS", "1")
+        .env("STUD_UPLOAD_RETRY_MS", "1");
+    for name in [
+        "ROBLOX_USER_ID",
+        "STUD_USER_ID",
+        "ROBLOX_GROUP_ID",
+        "STUD_GROUP_ID",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn parse_multipart(req: &CloudRequest) -> (Value, String, String, Vec<u8>) {
+    let ct = &req.headers["content-type"];
+    let boundary = ct
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("multipart content-type");
+    let delim = format!("--{boundary}");
+    let raw = &req.body;
+    let delim_bytes = delim.as_bytes();
+    let mut positions = Vec::new();
+    let mut i = 0;
+    while i + delim_bytes.len() <= raw.len() {
+        if &raw[i..i + delim_bytes.len()] == delim_bytes {
+            positions.push(i);
+            i += delim_bytes.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert_eq!(positions.len(), 3, "expected 2 parts + closing boundary");
+    let part1 = &raw[positions[0] + delim_bytes.len() + 2..positions[1] - 2];
+    let part2 = &raw[positions[1] + delim_bytes.len() + 2..positions[2] - 2];
+    fn split_part(part: &[u8]) -> (String, &[u8]) {
+        let idx = part
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header separator");
+        (
+            String::from_utf8(part[..idx].to_vec()).unwrap(),
+            &part[idx + 4..],
+        )
+    }
+    let (h1, b1) = split_part(part1);
+    assert!(h1.contains(r#"name="request""#), "{h1}");
+    assert!(h1.contains("Content-Type: application/json"), "{h1}");
+    let meta: Value = serde_json::from_slice(b1).unwrap();
+
+    let (h2, b2) = split_part(part2);
+    assert!(h2.contains(r#"name="fileContent""#), "{h2}");
+    let filename = h2
+        .split("filename=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+    let mime = h2
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Type: "))
+        .unwrap()
+        .trim()
+        .to_owned();
+    (meta, filename, mime, b2.to_vec())
+}
+
+#[test]
+fn upload_single_file_polls_operation_and_supports_update_patch() {
+    let f = Fixture::new();
+    let png_bytes = b"\x89PNG\r\n\x1a\nhero-sprite-bytes";
+    fs::write(f.root.join("hero.png"), png_bytes).unwrap();
+
+    let (url, server) = mock_cloud(vec![
+        (
+            "200 OK",
+            r#"{"path":"operations/op-single-1","done":false}"#.into(),
+        ),
+        (
+            "200 OK",
+            r#"{"path":"operations/op-single-1","done":false}"#.into(),
+        ),
+        (
+            "200 OK",
+            r#"{"path":"operations/op-single-1","done":true,"response":{"assetId":"777001","assetType":"ASSET_TYPE_IMAGE","moderationResult":{"moderationState":"MODERATION_STATE_APPROVED"}}}"#.into(),
+        ),
+    ]);
+    let result = parsed(
+        upload_command(&f, &url)
+            .env("ROBLOX_OPEN_CLOUD_API_KEY", MOCK_API_KEY)
+            .args([
+                "upload",
+                "hero.png",
+                "--user-id",
+                "42",
+                "--name",
+                "Hero Icon",
+                "--expected-price",
+                "0",
+                "--rpm",
+                "6000",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].line, "POST /assets/v1/assets HTTP/1.1");
+    assert_eq!(requests[0].headers["x-api-key"], MOCK_API_KEY);
+    let (meta, filename, mime, body) = parse_multipart(&requests[0]);
+    assert_eq!(meta["assetType"], "Image");
+    assert_eq!(meta["displayName"], "Hero Icon");
+    assert_eq!(meta["creationContext"]["creator"]["userId"], "42");
+    assert_eq!(meta["creationContext"]["expectedPrice"], 0);
+    assert_eq!(filename, "hero.png");
+    assert_eq!(mime, "image/png");
+    assert_eq!(body, png_bytes);
+    assert_eq!(
+        requests[1].line,
+        "GET /assets/v1/operations/op-single-1 HTTP/1.1"
+    );
+    assert_eq!(
+        requests[2].line,
+        "GET /assets/v1/operations/op-single-1 HTTP/1.1"
+    );
+    assert_eq!(result["uploaded"], 1);
+    assert_eq!(result["updated"], 0);
+    assert_eq!(result["items"][0]["uri"], "rbxassetid://777001");
+    assert_eq!(result["items"][0]["asset_id"], 777001);
+    assert_eq!(result["items"][0]["status"], "uploaded");
+    assert_eq!(
+        result["items"][0]["moderation_state"],
+        "MODERATION_STATE_APPROVED"
+    );
+    assert!(!f.root.join("cloud-assets.json").exists());
+
+    // Update existing asset in-place via PATCH
+    let (url2, server2) = mock_cloud(vec![
+        ("200 OK", r#"{"operationId":"op-patch-2"}"#.into()),
+        (
+            "200 OK",
+            r#"{"done":true,"response":{"assetId":"777001"}}"#.into(),
+        ),
+    ]);
+    let patch_res = parsed(
+        upload_command(&f, &url2)
+            .env("ROBLOX_OPEN_CLOUD_API_KEY", MOCK_API_KEY)
+            .args([
+                "upload",
+                "hero.png",
+                "--update",
+                "777001",
+                "--asset-type",
+                "decal",
+                "--rpm",
+                "6000",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let patch_reqs = server2.join().unwrap();
+    assert_eq!(patch_reqs[0].line, "PATCH /assets/v1/assets/777001 HTTP/1.1");
+    let (patch_meta, _, _, _) = parse_multipart(&patch_reqs[0]);
+    assert_eq!(patch_meta["assetId"], "777001");
+    assert_eq!(patch_meta["assetType"], "Decal");
+    assert_eq!(
+        patch_reqs[1].line,
+        "GET /assets/v1/operations/op-patch-2 HTTP/1.1"
+    );
+    assert_eq!(patch_res["updated"], 1);
+    assert_eq!(patch_res["items"][0]["status"], "updated");
+    assert_eq!(patch_res["items"][0]["uri"], "rbxassetid://777001");
+}
+
+#[test]
+fn upload_directory_deduplicates_caches_in_ledger_and_writes_luau_manifest() {
+    let f = Fixture::new();
+    let logo = b"\x89PNG\r\n\x1a\nshared-logo-bytes";
+    let sfx = b"OggS\x00jump-sound-bytes";
+    let fbx = b"Kaydara FBX Binary  \x00sword";
+    fs::create_dir_all(f.root.join("assets/ui")).unwrap();
+    fs::create_dir_all(f.root.join("assets/sfx")).unwrap();
+    fs::create_dir_all(f.root.join("assets/mesh")).unwrap();
+    fs::write(f.root.join("assets/ui/logo.png"), logo).unwrap();
+    fs::write(f.root.join("assets/ui/logo_copy.png"), logo).unwrap();
+    fs::write(f.root.join("assets/sfx/jump.ogg"), sfx).unwrap();
+    fs::write(f.root.join("assets/mesh/sword.fbx"), fbx).unwrap();
+    fs::write(f.root.join("assets/readme.txt"), "ignored").unwrap();
+
+    // Dry-run needs no API key and no creator ID, and mutates nothing on disk
+    let dry = parsed(
+        upload_command(&f, "http://127.0.0.1:1")
+            .args(["upload", "assets", "--dry-run", "--luau", "src/Assets.luau"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["would_upload"], 3);
+    assert_eq!(dry["unique_assets"], 3);
+    assert_eq!(dry["total_files"], 4);
+    assert_eq!(dry["skipped"], 0);
+    assert!(!f.root.join("cloud-assets.json").exists());
+    assert!(!f.root.join("src/Assets.luau").exists());
+
+    // Real upload: 3 unique uploads (4 files) using --jobs 1 for deterministic mock order
+    // Sorted order by relative path: mesh/sword.fbx, sfx/jump.ogg, ui/logo.png (+ ui/logo_copy.png)
+    let (url, server) = mock_cloud(vec![
+        (
+            "200 OK",
+            r#"{"done":true,"response":{"assetId":"1001"}}"#.into(),
+        ),
+        (
+            "200 OK",
+            r#"{"done":true,"response":{"assetId":"1002"}}"#.into(),
+        ),
+        (
+            "200 OK",
+            r#"{"done":true,"response":{"assetId":"1003"}}"#.into(),
+        ),
+    ]);
+    let res = parsed(
+        upload_command(&f, &url)
+            .env("ROBLOX_OPEN_CLOUD_API_KEY", MOCK_API_KEY)
+            .args([
+                "upload",
+                "assets",
+                "--group-id",
+                "521478388",
+                "--prefix",
+                "game_",
+                "--jobs",
+                "1",
+                "--rpm",
+                "6000",
+                "--luau",
+                "src/Assets.luau",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let (m0, fn0, mime0, _) = parse_multipart(&reqs[0]);
+    let (m1, fn1, mime1, _) = parse_multipart(&reqs[1]);
+    let (m2, fn2, mime2, _) = parse_multipart(&reqs[2]);
+    assert_eq!((m0["assetType"].as_str(), fn0.as_str(), mime0.as_str()), (Some("Model"), "sword.fbx", "model/fbx"));
+    assert_eq!((m1["assetType"].as_str(), fn1.as_str(), mime1.as_str()), (Some("Audio"), "jump.ogg", "audio/ogg"));
+    assert_eq!((m2["assetType"].as_str(), fn2.as_str(), mime2.as_str()), (Some("Image"), "logo.png", "image/png"));
+    assert_eq!(m0["displayName"], "game_sword");
+    assert_eq!(m0["creationContext"]["creator"]["groupId"], "521478388");
+
+    assert_eq!(res["uploaded"], 3);
+    assert_eq!(res["skipped"], 0);
+    assert_eq!(res["total_files"], 4);
+
+    // Verify hoist/sentinel-compatible schema_version 1 ledger
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(f.root.join("cloud-assets.json")).unwrap()).unwrap();
+    assert_eq!(ledger["schema_version"], 1);
+    assert_eq!(ledger["by_sha256"].as_object().unwrap().len(), 3);
+    assert_eq!(ledger["by_path"]["mesh/sword.fbx"], "rbxassetid://1001");
+    assert_eq!(ledger["by_path"]["sfx/jump.ogg"], "rbxassetid://1002");
+    assert_eq!(ledger["by_path"]["ui/logo.png"], "rbxassetid://1003");
+    assert_eq!(ledger["by_path"]["ui/logo_copy.png"], "rbxassetid://1003");
+    assert!(ledger.get("pending_operations").is_none());
+
+    // Verify generated Luau manifest starts with --!optimize 2 and parses cleanly
+    let luau = fs::read_to_string(f.root.join("src/Assets.luau")).unwrap();
+    assert!(luau.starts_with("--!optimize 2\n"));
+    assert!(!luau.contains("--!native"));
+    full_moon::parse(&luau).expect("generated Luau manifest must parse cleanly");
+    assert!(luau.contains(r#"["ui/logo.png"] = "rbxassetid://1003""#));
+    assert!(luau.contains(r#"["ui/logo_copy.png"] = "rbxassetid://1003""#));
+
+    // Second run hits cache completely: zero HTTP requests!
+    let cached = parsed(
+        upload_command(&f, "http://127.0.0.1:1")
+            .env("ROBLOX_GROUP_ID", "521478388")
+            .args(["upload", "assets"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(cached["uploaded"], 0);
+    assert_eq!(cached["skipped"], 3);
+    assert_eq!(cached["total_files"], 4);
+    assert!(cached["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["status"] == "cached"));
+}
+
+#[test]
+fn upload_resumes_pending_operation_retries_429_and_redacts_api_key() {
+    let f = Fixture::new();
+    let img = b"\x89PNG\r\n\x1a\nresumable-image";
+    fs::write(f.root.join("icon.png"), img).unwrap();
+    let sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(img))
+    };
+    let ledger_path = f.root.join("resume-ledger.json");
+    fs::write(
+        &ledger_path,
+        json!({
+            "schema_version": 1,
+            "by_sha256": {},
+            "by_path": {},
+            "assets": {},
+            "pending_operations": {
+                sha.clone(): "operations/resumed-op-99"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // First poll gets HTTP 429 with Retry-After: 0, second poll succeeds — NO POST issued!
+    let (url, server) = mock_cloud_with_headers(vec![
+        (
+            "429 Too Many Requests",
+            vec![("Retry-After", "0")],
+            r#"{"message":"slow down"}"#.into(),
+        ),
+        (
+            "200 OK",
+            vec![],
+            r#"{"done":true,"response":{"assetId":"888999"}}"#.into(),
+        ),
+    ]);
+    let res = parsed(
+        upload_command(&f, &url)
+            .env("ROBLOX_OPEN_CLOUD_API_KEY", MOCK_API_KEY)
+            .args([
+                "upload",
+                "icon.png",
+                "--user-id",
+                "7",
+                "--ledger",
+                "resume-ledger.json",
+                "--rpm",
+                "6000",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0].line,
+        "GET /assets/v1/operations/resumed-op-99 HTTP/1.1"
+    );
+    assert_eq!(
+        reqs[1].line,
+        "GET /assets/v1/operations/resumed-op-99 HTTP/1.1"
+    );
+    assert_eq!(res["items"][0]["uri"], "rbxassetid://888999");
+
+    let saved: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    assert_eq!(saved["by_sha256"][&sha], "rbxassetid://888999");
+    assert!(saved.get("pending_operations").is_none());
+
+    // Error responses echoing the API key must redact it everywhere
+    let (err_url, err_server) = mock_cloud(vec![(
+        "403 Forbidden",
+        format!(r#"{{"message":"invalid key {MOCK_API_KEY} rejected"}}"#),
+    )]);
+    let err_out = upload_command(&f, &err_url)
+        .env("ROBLOX_OPEN_CLOUD_API_KEY", MOCK_API_KEY)
+        .args(["upload", "icon.png", "--user-id", "7", "--no-ledger"])
+        .output()
+        .unwrap();
+    let _ = err_server.join().unwrap();
+    assert!(!err_out.status.success());
+    let stdout = String::from_utf8_lossy(&err_out.stdout);
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(!stdout.contains(MOCK_API_KEY), "{stdout}");
+    assert!(!stderr.contains(MOCK_API_KEY), "{stderr}");
+    assert!(stdout.contains("[redacted]"), "{stdout}");
+}
+
+#[test]
+fn upload_validates_filters_limits_and_rejects_bad_inputs() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root.join("pack")).unwrap();
+    fs::write(f.root.join("pack/a.png"), b"png-1").unwrap();
+    fs::write(f.root.join("pack/b.ogg"), b"ogg-1").unwrap();
+    fs::write(f.root.join("pack/c.ogg"), b"ogg-2").unwrap();
+    fs::write(f.root.join("notes.txt"), b"plain").unwrap();
+
+    // --only-ext + --limit work cleanly
+    let limited = parsed(
+        upload_command(&f, "http://127.0.0.1:1")
+            .args([
+                "upload",
+                "pack",
+                "--dry-run",
+                "--only-ext",
+                "ogg",
+                "--limit",
+                "1",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(limited["total_files"], 2);
+    assert_eq!(limited["would_upload"], 1);
+
+    // Unsupported single file rejected
+    let bad_ext = upload_command(&f, "http://127.0.0.1:1")
+        .args(["upload", "notes.txt", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!bad_ext.status.success());
+
+    // --update on a directory rejected
+    let bad_update = upload_command(&f, "http://127.0.0.1:1")
+        .args(["upload", "pack", "--update", "123", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!bad_update.status.success());
+
+    // Missing creator on real upload rejected
+    let no_creator = upload_command(&f, "http://127.0.0.1:1")
+        .env("ROBLOX_OPEN_CLOUD_API_KEY", MOCK_API_KEY)
+        .args(["upload", "pack/a.png"])
+        .output()
+        .unwrap();
+    assert!(!no_creator.status.success());
+    let msg = String::from_utf8_lossy(&no_creator.stdout);
+    assert!(msg.contains("missing creator"), "{msg}");
+}
