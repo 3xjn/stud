@@ -89,10 +89,14 @@ pub enum Command {
         timeout: Duration,
     },
     /// Execute inline Luau, a .lua/.luau file, or stdin (-).
+    /// Runs in game Script/LocalScript context by default on Client/Server VMs; pass --plugin for Studio PluginSecurity.
     Run {
         code: Option<String>,
         #[arg(long, value_enum)]
         vm: Option<Vm>,
+        /// Run directly in Studio PluginSecurity context instead of the default game Script context (Client/Server VMs).
+        #[arg(long)]
+        plugin: bool,
         /// Override RPC timeout (e.g. 10s, 5000ms).
         #[arg(long, value_parser = duration)]
         timeout: Option<Duration>,

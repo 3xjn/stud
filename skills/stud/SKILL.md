@@ -20,7 +20,7 @@ Run `stud` directly from PATH. Use `stud <command> --help` for flags.
 - Build offline place artifacts without Studio or Rojo using `stud build [project.project.json|directory] -o <out.rbxl|.rbxlx>`.
 - Stage local assets with `stud stage <source-dir> --ns <name> [--clean]`, giving `rbxasset://<name>/...`.
 - Use `stud play --timeout 15s` and `stud stop --timeout 15s` for solo Play/Edit transitions.
-- Probe with `stud run 'return game.PlaceId' --vm edit`, `stud run probe.luau --vm client --timeout 10s`, or pipe code into `stud run -` (UTF-8 BOM and CRLF are stripped automatically). Default VM picks `Server`/`Client` automatically for active `stud multi` roles, otherwise Client in Play or Edit.
+- Probe with `stud run 'return game.PlaceId' --vm edit`, `stud run probe.luau --vm client --timeout 10s`, or pipe code into `stud run -` (UTF-8 BOM and CRLF are stripped automatically). Default VM picks `Server`/`Client` automatically for active `stud multi` roles, otherwise Client in Play or Edit. On Client/Server Play VMs, `stud run` executes in real game Script/LocalScript context (identity 2, sharing `_G`/`shared` with game code) by default; pass `--plugin` only when you explicitly need Studio PluginSecurity APIs.
 - Read `stud logs -n 30 --errors`, or stream live output with `stud logs --follow` (`-f`).
 - Capture with `stud snap -o '<out.png>' [--timeout 10s]` (or `.jpg`); optional paired `--pos x,y,z --look x,y,z` temporarily sets the camera.
 - Save only when requested: `stud save [--notes 'checkpoint']`; this saves in Studio and does not publish.

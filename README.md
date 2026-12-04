@@ -125,7 +125,7 @@ Pass `-s <id|name|file|role>` (or `--studio`) to target a specific window:
 | `stud multi <start\|add\|status\|stop>` | Manage local 1-Server + N-Client multiplayer test sessions |
 | `stud play [--timeout 15s]` | Start a solo playtest and wait for a live DataModel |
 | `stud stop [--timeout 15s]` | Stop a solo playtest and wait for Edit mode |
-| `stud run [code\|file\|-]` | Execute inline Luau, a `.lua`/`.luau` file, or stdin (`--vm`, `--timeout`, `--all-clients`) |
+| `stud run [code\|file\|-]` | Execute inline Luau, a `.lua`/`.luau` file, or stdin (`--vm`, `--plugin`, `--timeout`, `--all-clients`); defaults to real game Script/LocalScript context on Client/Server VMs so `_G`/`shared` match game scripts |
 | `stud input <click\|move\|scroll\|drag\|key\|type\|batch>` | Send mouse, keyboard, or gamepad inputs to a live Client playtest |
 | `stud logs [-n 30] [--errors] [-f]` | Tail or follow (`--follow`) Studio output logs |
 | `stud snap -o <file>` | Capture the Studio viewport as PNG or JPEG (`--pos`, `--look`, `--timeout`) |

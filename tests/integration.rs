@@ -1028,21 +1028,44 @@ fn play_and_stop_confirm_transition_and_do_not_thrash() {
 #[test]
 fn run_inline_file_stdin_and_vm_selection() {
     let f = Fixture::new();
-    assert_eq!(f.run(&["run", "return 42"])["vm"], "Edit");
+    // Edit VM always executes directly without a game-Script wrapper.
+    let edit = f.run(&["run", "return 42"]);
+    assert_eq!(edit["vm"], "Edit");
+    assert_eq!(edit["code"], "return 42");
+
+    // Client and Server Play VMs default to game Script context (RunContext = Server/Client)
+    // so probes share _G/shared with game scripts; --plugin opts back into raw PluginSecurity.
     let path = f.write("probe.luau", "return 'file'");
-    assert_eq!(
-        f.run(&["run", path.to_str().unwrap(), "--vm", "server"])["code"],
-        "return 'file'"
+    let srv_default = f.run(&["run", path.to_str().unwrap(), "--vm", "server"]);
+    assert_eq!(srv_default["vm"], "Server");
+    let srv_code = srv_default["code"].as_str().unwrap();
+    assert!(srv_code.contains("Enum.RunContext.Server"));
+    assert!(srv_code.contains("ServerScriptService"));
+    assert!(srv_code.contains("return 'file'"));
+
+    let srv_plugin = f.run(&["run", path.to_str().unwrap(), "--vm", "server", "--plugin"]);
+    assert_eq!(srv_plugin["code"], "return 'file'");
+
+    let play_default = parsed(
+        f.command("play")
+            .args(["run", "return 1"])
+            .output()
+            .unwrap(),
     );
-    assert_eq!(
-        parsed(
-            f.command("play")
-                .args(["run", "return 1"])
-                .output()
-                .unwrap()
-        )["vm"],
-        "Client"
+    assert_eq!(play_default["vm"], "Client");
+    let play_code = play_default["code"].as_str().unwrap();
+    assert!(play_code.contains("Enum.RunContext.Client"));
+    assert!(play_code.contains("return 1"));
+
+    let play_plugin = parsed(
+        f.command("play")
+            .args(["run", "--plugin", "return 1"])
+            .output()
+            .unwrap(),
     );
+    assert_eq!(play_plugin["vm"], "Client");
+    assert_eq!(play_plugin["code"], "return 1");
+
     let mut child = f
         .command("")
         .args(["run", "-"])
@@ -1440,7 +1463,7 @@ fn mute_doctor_and_bom_crlf_run_normalization() {
     assert_eq!(doc["connected_studios"], 1);
     assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
 
-    // Pipe UTF-8 BOM + CRLF Luau code into `stud run -`
+    // Pipe UTF-8 BOM + CRLF Luau code into `stud run -` (both default game context and --plugin)
     let mut child = f
         .command("play")
         .args(["run", "-", "--timeout", "3s"])
@@ -1458,8 +1481,34 @@ fn mute_doctor_and_bom_crlf_run_normalization() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["code"], "local x = 1\nreturn x\n");
+    let wrapped = parsed["code"].as_str().unwrap();
+    assert!(wrapped.contains("Enum.RunContext.Client"));
+    assert!(wrapped.contains(r#"local __src = "local x = 1\nreturn x\n""#));
     assert_eq!(parsed["vm"], "Client");
+
+    let mut plugin_child = f
+        .command("play")
+        .args(["run", "-", "--plugin", "--timeout", "3s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    plugin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("\u{feff}local x = 1\r\nreturn x\r\n".as_bytes())
+        .unwrap();
+    let plugin_out = plugin_child.wait_with_output().unwrap();
+    assert!(
+        plugin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plugin_out.stderr)
+    );
+    let plugin_parsed: Value = serde_json::from_slice(&plugin_out.stdout).unwrap();
+    assert_eq!(plugin_parsed["code"], "local x = 1\nreturn x\n");
+    assert_eq!(plugin_parsed["vm"], "Client");
 }
 
 #[test]
@@ -1516,7 +1565,7 @@ fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
     let c2_val: Value = serde_json::from_slice(&c2_run.stdout).unwrap();
     assert_eq!(c2_val["vm"], "Client");
 
-    // Fan-out across all multi clients
+    // Fan-out across all multi clients (default game context + --plugin opt-out)
     let all_run = f.command("multi").args(["run", "--all-clients", "return 9"]).output().unwrap();
     assert!(all_run.status.success(), "{}", String::from_utf8_lossy(&all_run.stdout));
     let all_val: Value = serde_json::from_slice(&all_run.stdout).unwrap();
@@ -1524,6 +1573,12 @@ fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["role"], "client:1");
     assert_eq!(results[1]["role"], "client:2");
+    assert!(results[0]["result"]["code"].as_str().unwrap().contains("Enum.RunContext.Client"));
+
+    let all_plugin = f.command("multi").args(["run", "--all-clients", "--plugin", "return 9"]).output().unwrap();
+    assert!(all_plugin.status.success(), "{}", String::from_utf8_lossy(&all_plugin.stdout));
+    let all_plugin_val: Value = serde_json::from_slice(&all_plugin.stdout).unwrap();
+    assert_eq!(all_plugin_val["results"][0]["result"]["code"], "return 9");
 
     // Stop restores original server.rbxl and clears session file
     let stop_out = f.command("multi").args(["multi", "stop"]).output().unwrap();

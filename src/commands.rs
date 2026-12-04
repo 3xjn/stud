@@ -193,6 +193,94 @@ fn read_code(argument: Option<&str>) -> Result<String> {
     };
     Ok(normalize_luau(&raw))
 }
+/// Wrap `code` so `Client`/`Server` Play probes run in real game Script context (identity 2,
+/// sharing `_G`/`shared` with game scripts) unless `--plugin` explicitly requests PluginSecurity.
+/// `Edit` VM has no running game VM and always runs directly.
+pub fn prepare_run_code(vm: &str, code: &str, plugin: bool, timeout: Duration) -> String {
+    if plugin || !matches!(vm, "Client" | "Server") {
+        return code.to_string();
+    }
+    let (run_context, parent_expr) = if vm == "Server" {
+        ("Server", r#"game:GetService("ServerScriptService")"#)
+    } else {
+        (
+            "Client",
+            r#"(function() local __p = game:GetService("Players").LocalPlayer; return (__p and __p:FindFirstChildOfClass("PlayerGui")) or __p or game:GetService("ReplicatedStorage") end)()"#,
+        )
+    };
+    let wait_secs = (timeout.as_secs_f64() - 1.0).max(1.0);
+    let quoted_src = project::quote(code);
+    format!(
+        r#"local __src = {quoted_src}
+local __http = game:GetService("HttpService")
+local __s = Instance.new("Script")
+__s.Name = "__stud_run_" .. __http:GenerateGUID(false)
+__s.RunContext = Enum.RunContext.{run_context}
+local __ev = Instance.new("BindableEvent")
+__ev.Name = "__stud_done"
+__ev.Parent = __s
+__s.Source = "local __ev = script:WaitForChild(\"__stud_done\")\n"
+	.. "local __vals\n"
+	.. "local __ok, __err = xpcall(function()\n"
+	.. "\t__vals = table.pack((function()\n"
+	.. __src .. "\n"
+	.. "\tend)())\n"
+	.. "end, function(e)\n"
+	.. "\treturn debug.traceback(tostring(e), 2)\n"
+	.. "end)\n"
+	.. "if not __ok then\n"
+	.. "\t__ev:Fire(false, 1, tostring(__err))\n"
+	.. "\treturn\n"
+	.. "end\n"
+	.. "local __sent = pcall(__ev.Fire, __ev, true, __vals.n, table.unpack(__vals, 1, __vals.n))\n"
+	.. "if not __sent then\n"
+	.. "\tlocal __safe = {{}}\n"
+	.. "\tfor __i = 1, __vals.n do\n"
+	.. "\t\tlocal __v = __vals[__i]\n"
+	.. "\t\tlocal __t = type(__v)\n"
+	.. "\t\tif __t == \"table\" or __t == \"function\" or __t == \"thread\" then\n"
+	.. "\t\t\t__safe[__i] = tostring(__v)\n"
+	.. "\t\telse\n"
+	.. "\t\t\t__safe[__i] = __v\n"
+	.. "\t\tend\n"
+	.. "\tend\n"
+	.. "\t__ev:Fire(true, __vals.n, table.unpack(__safe, 1, __vals.n))\n"
+	.. "end\n"
+local __done, __ok, __n, __vals = false, false, 0, nil
+local __conn = __ev.Event:Connect(function(ok, n, ...)
+	__done = true
+	__ok = ok
+	__n = n or 0
+	__vals = table.pack(...)
+end)
+local __logConn = game:GetService("LogService").MessageOut:Connect(function(msg, mtype)
+	if not __done and mtype == Enum.MessageType.MessageError and string.find(msg, __s.Name, 1, true) then
+		__done = true
+		__ok = false
+		__n = 1
+		__vals = {{ n = 1, [1] = msg }}
+	end
+end)
+__s.Parent = {parent_expr}
+local __t0 = os.clock()
+while not __done and os.clock() - __t0 < {wait_secs:.3} do
+	task.wait()
+end
+__conn:Disconnect()
+__logConn:Disconnect()
+__s:Destroy()
+if not __done then
+	error("stud run: game script timed out after {wait_secs:.1}s", 0)
+end
+if not __ok then
+	error(tostring(__vals and __vals[1] or "stud run: script error"), 0)
+end
+if __n == 0 then
+	return nil
+end
+return table.unpack(__vals, 1, __n)"#
+    )
+}
 pub fn log_lines(value: &Value) -> Vec<String> {
     match value {
         Value::String(s) => s.lines().map(str::to_string).collect(),
@@ -829,6 +917,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
     // Fan-out execution across every client in the active `stud multi` session
     if let Command::Run {
         code,
+        plugin,
         timeout,
         all_clients: true,
         ..
@@ -844,10 +933,11 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         if let Some(t) = timeout {
             client.timeout = *t;
         }
+        let payload_code = prepare_run_code("Client", &code, *plugin, client.timeout);
         let mut results = Vec::with_capacity(session.clients.len());
         let mut lines = Vec::with_capacity(session.clients.len());
         for c in &session.clients {
-            let val = client.execute(&c.studio_id, "Client", &code)?;
+            let val = client.execute(&c.studio_id, "Client", &payload_code)?;
             let rendered = val.as_str().map(str::to_owned).unwrap_or_else(|| val.to_string());
             lines.push(format!("client:{} ({}): {rendered}", c.index, c.player_name));
             results.push(json!({
@@ -999,6 +1089,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         Command::Run {
             code,
             vm,
+            plugin,
             timeout,
             ..
         } => {
@@ -1020,7 +1111,8 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                     Vm::Edit.name()
                 }
             };
-            let result = client.execute(id, vm, &code)?;
+            let payload_code = prepare_run_code(vm, &code, *plugin, client.timeout);
+            let result = client.execute(id, vm, &payload_code)?;
             print(cli, &result, result.as_str().unwrap_or(&result.to_string()));
         }
         Command::Input { action } => {
