@@ -64,6 +64,15 @@ pub enum Command {
         /// Run Studio on an isolated silent background desktop (Windows) and mute audio.
         #[arg(long)]
         silent: bool,
+        /// Launch headless and mute Studio audio.
+        #[arg(long)]
+        headless: bool,
+        /// Disable viewport rendering (implies --headless).
+        #[arg(long)]
+        no_graphics: bool,
+        /// Headless viewport dimensions, for example 1280x720.
+        #[arg(long)]
+        viewport: Option<String>,
         /// Mute Studio audio once connected.
         #[arg(long)]
         mute: bool,
@@ -73,6 +82,9 @@ pub enum Command {
         #[arg(long, default_value = "30s", value_parser = duration)]
         timeout: Duration,
     },
+    /// Execute Luau or capture a frame in a temporary headless Studio.
+    #[command(visible_alias = "headless")]
+    Exec(ExecArgs),
     /// Manage multi-client local Server + N Clients playtest sessions.
     Multi {
         #[command(subcommand)]
@@ -165,6 +177,45 @@ pub enum MultiCommand {
 }
 
 #[derive(Args, Debug)]
+pub struct ExecArgs {
+    /// Inline Luau, a .lua/.luau file, or - for stdin (optional when --snap is used).
+    pub code: Option<String>,
+    /// Project file, directory, or prebuilt .rbxl/.rbxlx file (defaults to ".").
+    #[arg(short = 'p', long = "place")]
+    pub place: Option<PathBuf>,
+    /// Start a solo playtest (Server + Client DataModels) before running/snapping.
+    #[arg(long)]
+    pub play: bool,
+    /// Target DataModel VM (defaults to Client when --play is set, otherwise Edit).
+    #[arg(long, value_enum)]
+    pub vm: Option<Vm>,
+    /// Run directly in Studio PluginSecurity context instead of game Script context (Client/Server VMs).
+    #[arg(long)]
+    pub plugin: bool,
+    /// Disable 3D rendering (zero-window NoGraphics mode; incompatible with --snap).
+    #[arg(long)]
+    pub no_graphics: bool,
+    /// Headless viewport size (default 1280x720).
+    #[arg(long)]
+    pub viewport: Option<String>,
+    /// Capture a PNG or JPEG screenshot before exiting.
+    #[arg(long)]
+    pub snap: Option<PathBuf>,
+    /// Camera position for --snap (x,y,z; requires --look).
+    #[arg(long, value_parser = vector, allow_hyphen_values = true, requires = "look")]
+    pub pos: Option<[f64; 3]>,
+    /// Camera look-at target for --snap (x,y,z; requires --pos).
+    #[arg(long, value_parser = vector, allow_hyphen_values = true, requires = "pos")]
+    pub look: Option<[f64; 3]>,
+    /// Force StudioMCP execution even for Edit-mode scripts.
+    #[arg(long)]
+    pub mcp: bool,
+    /// Overall timeout (e.g. 45s, 2m).
+    #[arg(long, default_value = "45s", value_parser = duration)]
+    pub timeout: Duration,
+}
+
+#[derive(Args, Debug)]
 pub struct MultiStartArgs {
     /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
     pub target: Option<PathBuf>,
@@ -180,6 +231,15 @@ pub struct MultiStartArgs {
     /// Run Server + Client Studios on an isolated silent background desktop (Windows) and mute audio.
     #[arg(long)]
     pub silent: bool,
+    /// Launch headless and mute Studio audio.
+    #[arg(long)]
+    pub headless: bool,
+    /// Disable viewport rendering (implies --headless).
+    #[arg(long)]
+    pub no_graphics: bool,
+    /// Headless viewport dimensions, for example 1280x720.
+    #[arg(long)]
+    pub viewport: Option<String>,
     /// Mute Studio audio on all spawned Server + Client Studios.
     #[arg(long)]
     pub mute: bool,
@@ -403,6 +463,8 @@ impl Vm {
 fn duration(text: &str) -> std::result::Result<Duration, String> {
     let (number, scale) = if let Some(n) = text.strip_suffix("ms") {
         (n, 0.001)
+    } else if let Some(n) = text.strip_suffix('m') {
+        (n, 60.0)
     } else {
         (text.strip_suffix('s').unwrap_or(text), 1.0)
     };

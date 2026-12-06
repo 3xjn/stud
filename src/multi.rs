@@ -30,6 +30,12 @@ pub struct MultiClient {
 pub struct MultiSession {
     pub place: String,
     pub port: u16,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub no_graphics: bool,
+    #[serde(default)]
+    pub viewport: Option<String>,
     pub silent: bool,
     pub muted: bool,
     pub desktop: Option<String>,
@@ -303,6 +309,12 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
     if args.clients == 0 || args.clients > 8 {
         return Err("--clients must be between 1 and 8".into());
     }
+    let headless = args.headless || args.no_graphics;
+    let viewport = args
+        .viewport
+        .as_deref()
+        .map(crate::headless::parse_viewport)
+        .transpose()?;
     if let Some(existing) = load_session() {
         let any_alive = desktop::pid_alive(existing.server_pid)
             || existing.clients.iter().any(|c| desktop::pid_alive(c.pid));
@@ -322,6 +334,11 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
     }
 
     let studio_exe = mcp_client::studio_bin()?;
+    let env = if headless {
+        crate::headless::env_overrides(&studio_exe, args.no_graphics, viewport)?
+    } else {
+        Vec::new()
+    };
     let target = args.target.as_deref().unwrap_or(Path::new("."));
     let server_rbxl = mcp_client::server_rbxl_path()?;
     let existed = server_rbxl.is_file();
@@ -352,16 +369,19 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
         None => pick_free_port()?,
     };
 
-    let desktop_guard: Option<DesktopGuard> = if args.silent {
+    let desktop_guard: Option<DesktopGuard> = if args.silent || headless {
         desktop::create_hidden_desktop(&format!("stud-multi-{port}"))
     } else {
         None
     };
     let desktop_spec = desktop_guard.as_ref().map(DesktopGuard::desktop_spec);
-    let desktop_name = desktop_guard
-        .as_ref()
-        .map(|g| g.name.clone())
-        .or_else(|| if args.silent { desktop::current_desktop_name() } else { None });
+    let desktop_name = desktop_guard.as_ref().map(|g| g.name.clone()).or_else(|| {
+        if args.silent || headless {
+            desktop::current_desktop_name()
+        } else {
+            None
+        }
+    });
 
     let mut client = Client::connect()?;
     let existing_ids: BTreeSet<String> = commands::studios(&mut client)?
@@ -371,7 +391,12 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
 
     let deadline = Instant::now() + args.timeout;
     let mut spawned_pids: Vec<u32> = Vec::new();
-    let should_mute = args.silent || args.mute;
+    let should_mute = args.silent || headless || args.mute;
+    let opts = desktop::SpawnOptions {
+        desktop_spec: desktop_spec.as_deref(),
+        env_overrides: &env,
+        hide_window: args.no_graphics,
+    };
 
     let boot_result: Result<MultiSession> = (|| {
         let srv_args = vec![
@@ -386,7 +411,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
             "-creatorType".into(),
             "0".into(),
         ];
-        let server_pid = desktop::spawn_studio(&studio_exe, &srv_args, desktop_spec.as_deref())?;
+        let server_pid = desktop::spawn_studio_with(&studio_exe, &srv_args, opts)?;
         spawned_pids.push(server_pid);
 
         let server_studio_id = wait_for_server(&mut client, &existing_ids, deadline)?;
@@ -414,7 +439,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
             if i > 0 {
                 thread::sleep(Duration::from_millis(1200));
             }
-            let pid = desktop::spawn_studio(&studio_exe, &cli_args, desktop_spec.as_deref())?;
+            let pid = desktop::spawn_studio_with(&studio_exe, &cli_args, opts)?;
             spawned_pids.push(pid);
             client_pids.push(pid);
         }
@@ -439,6 +464,9 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
         let session = MultiSession {
             place: place_label,
             port,
+            headless,
+            no_graphics: args.no_graphics,
+            viewport: args.viewport.clone(),
             silent: args.silent,
             muted: should_mute,
             desktop: desktop_name,
@@ -479,7 +507,7 @@ pub fn add_clients(count: usize, timeout: Duration) -> Result<MultiSession> {
         return Err("the stud multi server process is no longer running; run `stud multi stop` and start a fresh session".into());
     }
     let studio_exe = mcp_client::studio_bin()?;
-    let desktop_spec = if session.silent {
+    let desktop_spec = if session.silent || session.headless {
         session
             .desktop
             .as_deref()
@@ -511,16 +539,35 @@ pub fn add_clients(count: usize, timeout: Duration) -> Result<MultiSession> {
         "-universeId".into(),
         "0".into(),
     ];
+    let viewport = session
+        .viewport
+        .as_deref()
+        .map(crate::headless::parse_viewport)
+        .transpose()?;
+    let env = if session.headless {
+        crate::headless::env_overrides(&studio_exe, session.no_graphics, viewport)?
+    } else {
+        Vec::new()
+    };
+    let opts = desktop::SpawnOptions {
+        desktop_spec: desktop_spec.as_deref(),
+        env_overrides: &env,
+        hide_window: session.no_graphics,
+    };
     let mut new_pids = Vec::with_capacity(count);
     for i in 0..count {
         if i > 0 {
             thread::sleep(Duration::from_millis(1200));
         }
-        new_pids.push(desktop::spawn_studio(
-            &studio_exe,
-            &cli_args,
-            desktop_spec.as_deref(),
-        )?);
+        match desktop::spawn_studio_with(&studio_exe, &cli_args, opts) {
+            Ok(pid) => new_pids.push(pid),
+            Err(e) => {
+                for pid in new_pids {
+                    desktop::kill_pid(pid);
+                }
+                return Err(e);
+            }
+        }
     }
 
     let start_idx = session.clients.iter().map(|c| c.index).max().unwrap_or(0) + 1;
@@ -605,6 +652,7 @@ pub fn status_value() -> Value {
         "place": session.place,
         "port": session.port,
         "silent": session.silent,
+        "headless": session.headless, "no_graphics": session.no_graphics, "viewport": session.viewport,
         "muted": session.muted,
         "desktop": session.desktop,
         "server": {

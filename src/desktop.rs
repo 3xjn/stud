@@ -1,5 +1,5 @@
 use crate::Result;
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 /// Holds an open Win32 desktop handle while child processes attach to it.
 /// Windows keeps the desktop alive until every process referencing it exits.
@@ -65,21 +65,102 @@ pub fn create_hidden_desktop(name: &str) -> Option<DesktopGuard> {
 /// Spawns a Roblox Studio process (optionally attached to a hidden Win32 desktop),
 /// returning its OS process ID.
 pub fn spawn_studio(exe: &Path, args: &[String], desktop_spec: Option<&str>) -> Result<u32> {
+    spawn_studio_with(
+        exe,
+        args,
+        SpawnOptions {
+            desktop_spec,
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct SpawnOptions<'a> {
+    pub desktop_spec: Option<&'a str>,
+    pub env_overrides: &'a [(String, String)],
+    pub hide_window: bool,
+}
+
+pub(crate) struct StudioProcess {
+    pid: u32,
+    #[cfg(windows)]
+    handle: std::os::windows::io::OwnedHandle,
+    #[cfg(not(windows))]
+    child: std::process::Child,
+}
+
+pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<StudioProcess> {
     #[cfg(windows)]
     {
-        win32::spawn_process(exe, args, desktop_spec)
+        win32::spawn_process(exe, args, opts)
     }
     #[cfg(not(windows))]
     {
-        let _ = desktop_spec;
         let child = std::process::Command::new(exe)
             .args(args)
+            .envs(opts.env_overrides.iter().map(|(k, v)| (k, v)))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
-        Ok(child.id())
+        Ok(StudioProcess {
+            pid: child.id(),
+            child,
+        })
+    }
+}
+
+impl StudioProcess {
+    pub(crate) fn terminate(&mut self) {
+        #[cfg(windows)]
+        win32::terminate(&self.handle);
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+    fn wait(&mut self, timeout: Duration) -> Result<Option<i32>> {
+        #[cfg(windows)]
+        {
+            win32::wait(&self.handle, timeout)
+        }
+        #[cfg(not(windows))]
+        {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    return Ok(Some(status.code().unwrap_or(-1)));
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(20).min(remaining));
+            }
+        }
+    }
+}
+
+pub fn spawn_studio_with(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<u32> {
+    Ok(launch(exe, args, opts)?.pid)
+}
+
+pub fn run_studio_blocking(
+    exe: &Path,
+    args: &[String],
+    opts: SpawnOptions<'_>,
+    timeout: Duration,
+) -> Result<i32> {
+    let mut process = launch(exe, args, opts)?;
+    match process.wait(timeout) {
+        Ok(Some(code)) => Ok(code),
+        result => {
+            process.terminate();
+            result?.ok_or_else(|| "Studio execution timed out".into())
+        }
     }
 }
 
@@ -158,13 +239,17 @@ pub fn quote_win32_arg(arg: &str) -> String {
 
 #[cfg(windows)]
 mod win32 {
-    use super::{quote_win32_arg, DesktopGuard};
+    use super::{quote_win32_arg, DesktopGuard, Duration, SpawnOptions, StudioProcess};
     use crate::Result;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
 
     const GENERIC_ALL: u32 = 0x1000_0000;
     const UOI_NAME: i32 = 2;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0400;
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    const STARTF_USESHOWWINDOW: u32 = 1;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
@@ -222,6 +307,14 @@ mod win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CompareStringOrdinal(
+            a: *const u16,
+            a_len: i32,
+            b: *const u16,
+            b_len: i32,
+            ignore_case: i32,
+        ) -> i32;
         fn GetCurrentThreadId() -> u32;
         fn CreateProcessW(
             lp_application_name: *const u16,
@@ -294,7 +387,97 @@ mod win32 {
         }
     }
 
-    pub fn spawn_process(exe: &Path, args: &[String], desktop_spec: Option<&str>) -> Result<u32> {
+    fn environment(
+        inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+        overrides: &[(String, String)],
+    ) -> Result<Vec<u16>> {
+        let mut entries = Vec::<(Vec<u16>, Vec<u16>)>::new();
+        for (key, value) in inherited.chain(overrides.iter().map(|(k, v)| (k.into(), v.into()))) {
+            let key: Vec<u16> = key.encode_wide().collect();
+            let value: Vec<u16> = value.encode_wide().collect();
+            if key.is_empty()
+                || key.contains(&0)
+                || key[1..].contains(&u16::from(b'='))
+                || value.contains(&0)
+            {
+                return Err("invalid process environment entry".into());
+            }
+            let pos = entries.binary_search_by(|(other, _)| unsafe {
+                CompareStringOrdinal(
+                    other.as_ptr(),
+                    other.len() as i32,
+                    key.as_ptr(),
+                    key.len() as i32,
+                    1,
+                )
+                .cmp(&2)
+            });
+            match pos {
+                Ok(i) => entries[i] = (key, value),
+                Err(i) => entries.insert(i, (key, value)),
+            }
+        }
+        let mut block = Vec::new();
+        for (key, value) in entries {
+            block.extend(key);
+            block.push(u16::from(b'='));
+            block.extend(value);
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
+    }
+
+    #[test]
+    fn unicode_environment_replaces_and_sorts() {
+        let vars = [
+            ("z".into(), "last".into()),
+            ("PATH".into(), "old".into()),
+            ("=C:".into(), "C:\\".into()),
+        ];
+        let overrides = [("path".into(), "é=雪".into()), ("A".into(), "".into())];
+        let block = environment(vars.into_iter(), &overrides).unwrap();
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "=C:=C:\\\0A=\0path=é=雪\0z=last\0\0"
+        );
+    }
+
+    pub(super) fn wait(handle: &OwnedHandle, timeout: Duration) -> Result<Option<i32>> {
+        unsafe {
+            match WaitForSingleObject(
+                handle.as_raw_handle(),
+                timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            ) {
+                0 => {
+                    let mut code = 0;
+                    if GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    Ok(Some(code as i32))
+                }
+                258 => Ok(None),
+                _ => Err(std::io::Error::last_os_error().into()),
+            }
+        }
+    }
+
+    pub(super) fn terminate(handle: &OwnedHandle) {
+        unsafe {
+            if TerminateProcess(handle.as_raw_handle(), 1) != 0 {
+                WaitForSingleObject(handle.as_raw_handle(), u32::MAX);
+            }
+        }
+    }
+
+    pub(super) fn spawn_process(
+        exe: &Path,
+        args: &[String],
+        opts: SpawnOptions<'_>,
+    ) -> Result<StudioProcess> {
         let exe_str = exe.to_string_lossy();
         let mut cmdline = quote_win32_arg(&exe_str);
         for arg in args {
@@ -303,7 +486,12 @@ mod win32 {
         }
         let app_wide = to_wide(&exe_str);
         let mut cmd_wide = to_wide(&cmdline);
-        let mut desktop_wide = desktop_spec.map(to_wide);
+        let mut desktop_wide = opts.desktop_spec.map(to_wide);
+        let mut block = if opts.env_overrides.is_empty() {
+            Vec::new()
+        } else {
+            environment(std::env::vars_os(), opts.env_overrides)?
+        };
 
         let mut si = StartupInfoW {
             cb: std::mem::size_of::<StartupInfoW>() as u32,
@@ -319,7 +507,9 @@ mod win32 {
             dw_x_count_chars: 0,
             dw_y_count_chars: 0,
             dw_fill_attribute: 0,
-            dw_flags: 0,
+            // Detached headless processes must not keep a caller's redirected pipes open.
+            dw_flags: (if block.is_empty() { 0 } else { STARTF_USESTDHANDLES })
+                | (if opts.hide_window { STARTF_USESHOWWINDOW } else { 0 }),
             w_show_window: 0,
             cb_reserved2: 0,
             lp_reserved2: ptr::null_mut(),
@@ -340,8 +530,17 @@ mod win32 {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0,
-                CREATE_NEW_PROCESS_GROUP,
-                ptr::null_mut(),
+                CREATE_NEW_PROCESS_GROUP
+                    | if block.is_empty() {
+                        0
+                    } else {
+                        CREATE_UNICODE_ENVIRONMENT
+                    },
+                if block.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    block.as_mut_ptr().cast()
+                },
                 ptr::null(),
                 &mut si,
                 &mut pi,
@@ -359,11 +558,11 @@ mod win32 {
             if !pi.h_thread.is_null() {
                 CloseHandle(pi.h_thread);
             }
-            if !pi.h_process.is_null() {
-                CloseHandle(pi.h_process);
-            }
+            Ok(StudioProcess {
+                pid: pi.dw_process_id,
+                handle: OwnedHandle::from_raw_handle(pi.h_process),
+            })
         }
-        Ok(pi.dw_process_id)
     }
 
     pub fn pid_alive(pid: u32) -> bool {

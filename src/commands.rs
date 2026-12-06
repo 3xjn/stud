@@ -1,6 +1,6 @@
 use crate::{
     cli::{Cli, Command, MultiCommand, ToggleState, Vm},
-    desktop, input,
+    desktop, headless, input,
     mcp_client::{self, payload, Client},
     multi,
     place::{self, Format},
@@ -16,6 +16,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod exec;
 
 pub fn print(cli: &Cli, value: &Value, text: &str) {
     if cli.json {
@@ -532,12 +534,59 @@ pub fn encode_image(bytes: Vec<u8>, extension: &str) -> Result<Vec<u8>> {
         Ok(out)
     }
 }
+fn capture(
+    client: &mut Client,
+    id: &str,
+    output: &Path,
+    pos: Option<[f64; 3]>,
+    look: Option<[f64; 3]>,
+) -> Result<Value> {
+    let mut args = json!({"studio_id":id,"capture_id":"stud"});
+    if let (Some(pos), Some(look)) = (pos, look) {
+        args["camera_position"] = json!(pos);
+        args["look_at_position"] = json!(look);
+    }
+    let result = client.call("screen_capture", args)?;
+    let bytes = image_bytes(&result)?;
+    let (width, height) = dimensions(&bytes).ok_or("cannot read capture dimensions")?;
+    let extension = output
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let bytes = encode_image(bytes, &extension)?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(output, &bytes)?;
+    Ok(json!({"path":output,"width":width,"height":height,"bytes":bytes.len()}))
+}
+
+fn mode_summary(headless: bool, no_graphics: bool, viewport: Option<&str>) -> String {
+    let mut text = String::new();
+    if headless {
+        text.push_str(", headless");
+    }
+    if no_graphics {
+        text.push_str(", no-graphics");
+    }
+    if let Some(size) = viewport {
+        text.push_str(&format!(", viewport {size}"));
+    }
+    text
+}
+
 fn format_multi_session(session: &multi::MultiSession) -> String {
     let mut lines = vec![format!(
-        "multi session active on 127.0.0.1:{} ({}{}{})",
+        "multi session active on 127.0.0.1:{} ({}{}{}{})",
         session.port,
         session.place,
         if session.silent { ", silent" } else { "" },
+        mode_summary(
+            session.headless,
+            session.no_graphics,
+            session.viewport.as_deref()
+        ),
         if session.muted { ", muted" } else { "" },
     )];
     if let Some(d) = &session.desktop {
@@ -578,6 +627,7 @@ fn run_doctor(cli: &Cli) -> Result<()> {
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
+        "headless": headless::capability_status(),
         "desktop": desktop_name,
         "studio_mcp": mcp.as_ref().ok().map(|p| p.display().to_string()),
         "studio_mcp_status": mcp_status,
@@ -590,7 +640,13 @@ fn run_doctor(cli: &Cli) -> Result<()> {
     });
 
     let mut lines = vec![
-        format!("stud {} ({}/{})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "stud {} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+        format!("Headless:       {}", headless::capability_status()),
         format!(
             "StudioMCP:      {}",
             mcp.as_ref()
@@ -642,15 +698,64 @@ fn run_doctor(cli: &Cli) -> Result<()> {
     print(cli, &report, &lines.join("\n"));
     Ok(())
 }
+fn wait_for_open(
+    client: &mut Client,
+    before: &BTreeSet<String>,
+    path: &Path,
+    deadline: Instant,
+) -> Option<String> {
+    let previous = client.timeout;
+    let expected = path.file_name().and_then(|s| s.to_str());
+    let mut found = None;
+    while Instant::now() < deadline {
+        client.timeout = previous
+            .min(Duration::from_secs(5))
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if let Ok(list) = studios(client) {
+            found = list.iter().find_map(|s| {
+                let id = s["id"].as_str()?;
+                s["name"].as_str()?;
+                let file_matches = expected
+                    .zip(s["file"].as_str())
+                    .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b));
+                (!id.is_empty()
+                    && !before.contains(id)
+                    && s["mode"]
+                        .as_str()
+                        .is_none_or(|mode| !mode.is_empty() && mode != "Unavailable")
+                    && file_matches)
+                    .then(|| id.to_owned())
+            });
+        }
+        if found.is_some() {
+            break;
+        }
+        thread::sleep(
+            Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    client.timeout = previous;
+    found
+}
+
 fn run_open(
     cli: &Cli,
     target: Option<&Path>,
     silent: bool,
+    effective_headless: bool,
+    no_graphics: bool,
+    viewport: Option<&str>,
     mute: bool,
     wait: bool,
     timeout: Duration,
 ) -> Result<()> {
     let studio_exe = mcp_client::studio_bin()?;
+    let dims = viewport.map(headless::parse_viewport).transpose()?;
+    let env = if effective_headless {
+        headless::env_overrides(&studio_exe, no_graphics, dims)?
+    } else {
+        Vec::new()
+    };
     let target = target.unwrap_or(Path::new("."));
     let place_path: PathBuf = if Format::from_path(target).is_some() && !target.is_dir() {
         target.canonicalize().unwrap_or_else(|_| target.to_path_buf())
@@ -662,13 +767,14 @@ fn run_open(
             .unwrap_or("place");
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let out = std::env::temp_dir().join(format!("stud-open-{stem}-{ts}.rbxl"));
+            .map_or(0, |d| d.as_nanos());
+        let pid = std::process::id();
+        let out = std::env::temp_dir().join(format!("stud-open-{stem}-{pid}-{ts}.rbxl"));
         place::build(target, &out)?;
         out
     };
 
-    let should_wait = wait || silent || mute;
+    let should_wait = wait || silent || effective_headless || mute;
     let mut mcp = if should_wait {
         Some(Client::connect()?)
     } else {
@@ -686,49 +792,41 @@ fn run_open(
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() % 100_000);
-    let guard = if silent {
+    let guard = if silent || effective_headless {
         desktop::create_hidden_desktop(&format!("stud-open-{ts}"))
     } else {
         None
     };
     let desktop_spec = guard.as_ref().map(desktop::DesktopGuard::desktop_spec);
-    let desktop_name = guard
-        .as_ref()
-        .map(|g| g.name.clone())
-        .or_else(|| if silent { desktop::current_desktop_name() } else { None });
+    let desktop_name = guard.as_ref().map(|g| g.name.clone()).or_else(|| {
+        if silent || effective_headless {
+            desktop::current_desktop_name()
+        } else {
+            None
+        }
+    });
 
     let args = vec![place_path.to_string_lossy().into_owned()];
-    let pid = desktop::spawn_studio(&studio_exe, &args, desktop_spec.as_deref())?;
+    let pid = desktop::spawn_studio_with(
+        &studio_exe,
+        &args,
+        desktop::SpawnOptions {
+            desktop_spec: desktop_spec.as_deref(),
+            env_overrides: &env,
+            hide_window: no_graphics,
+        },
+    )?;
 
     let mut studio_id: Option<String> = None;
-    let should_mute = silent || mute;
+    let should_mute = silent || effective_headless || mute;
     if let Some(c) = mcp.as_mut() {
         let deadline = Instant::now() + timeout;
-        let prev = c.timeout;
-        while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            c.timeout = prev.min(Duration::from_secs(5)).min(rem);
-            if let Ok(list) = studios(c) {
-                for s in list {
-                    let id = field(&s, "id");
-                    let mode = field(&s, "mode");
-                    if !id.is_empty() && !before.contains(id) && mode != "Unavailable" && !mode.is_empty() {
-                        studio_id = Some(id.to_owned());
-                        break;
-                    }
-                }
-            }
-            if studio_id.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
-        }
-        c.timeout = prev;
+        studio_id = wait_for_open(c, &before, &place_path, deadline);
         if let Some(sid) = &studio_id {
             if should_mute {
                 let _ = multi::set_studio_mute(c, sid, true);
             }
-        } else if wait {
+        } else if wait || effective_headless {
             return Err(format!(
                 "opened Studio (pid {pid}) but it did not connect to StudioMCP within {:.1}s",
                 timeout.as_secs_f64()
@@ -738,31 +836,34 @@ fn run_open(
     }
     drop(guard);
 
+    let modes = mode_summary(effective_headless, no_graphics, viewport);
     let text = match &studio_id {
         Some(sid) => format!(
-            "opened {} -> {sid} (pid {pid}{}{})",
+            "opened {} -> {sid} (pid {pid}{modes}{}{})",
             place_path.display(),
             if silent { ", silent" } else { "" },
             if should_mute { ", muted" } else { "" }
         ),
         None => format!(
-            "opened {} (pid {pid}{})",
+            "opened {} (pid {pid}{modes}{})",
             place_path.display(),
             if silent { ", silent" } else { "" }
         ),
     };
-    print(
-        cli,
-        &json!({
-            "pid": pid,
-            "studio_id": studio_id,
-            "place": place_path,
-            "silent": silent,
-            "muted": should_mute,
-            "desktop": desktop_name,
-        }),
-        &text,
-    );
+    let mut report = json!({
+        "pid": pid,
+        "studio_id": studio_id,
+        "place": place_path,
+        "silent": silent,
+        "headless": effective_headless,
+        "no_graphics": no_graphics,
+        "muted": should_mute,
+        "desktop": desktop_name,
+    });
+    if let Some(viewport) = viewport {
+        report["viewport"] = json!(viewport);
+    }
+    print(cli, &report, &text);
     Ok(())
 }
 fn format_sync_summary(
@@ -834,15 +935,31 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::Exec(args) = &cli.command {
+        return exec::run(cli, args);
+    }
     if let Command::Open {
         target,
         silent,
+        headless,
+        no_graphics,
+        viewport,
         mute,
         wait,
         timeout,
     } = &cli.command
     {
-        return run_open(cli, target.as_deref(), *silent, *mute, *wait, *timeout);
+        return run_open(
+            cli,
+            target.as_deref(),
+            *silent,
+            *headless || *no_graphics,
+            *no_graphics,
+            viewport.as_deref(),
+            *mute,
+            *wait,
+            *timeout,
+        );
     }
     if let Command::Multi { action } = &cli.command {
         match action {
@@ -866,9 +983,14 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                 let status = multi::status_value();
                 if status["active"].as_bool().unwrap_or(false) {
                     let mut lines = vec![format!(
-                        "multi session active on 127.0.0.1:{} ({})",
+                        "multi session active on 127.0.0.1:{} ({}{})",
                         status["port"],
-                        status["place"].as_str().unwrap_or("")
+                        status["place"].as_str().unwrap_or(""),
+                        mode_summary(
+                            status["headless"] == true,
+                            status["no_graphics"] == true,
+                            status["viewport"].as_str()
+                        )
                     )];
                     lines.push(format!(
                         "  server:   {}  [alive={}]  (pid {})",
@@ -1167,28 +1289,12 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             if let Some(t) = timeout {
                 client.timeout = *t;
             }
-            let mut args = json!({"studio_id":id,"capture_id":"stud"});
-            if let (Some(pos), Some(look)) = (pos, look) {
-                args["camera_position"] = json!(pos);
-                args["look_at_position"] = json!(look);
-            }
-            let result = client.call("screen_capture", args)?;
-            let bytes = image_bytes(&result)?;
-            let (width, height) = dimensions(&bytes).ok_or("cannot read capture dimensions")?;
-            let extension = output
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            let bytes = encode_image(bytes, &extension)?;
-            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(output, &bytes)?;
-            let kib = bytes.len() as f64 / 1024.0;
+            let info = capture(&mut client, id, output, *pos, *look)?;
+            let (width, height) = (&info["width"], &info["height"]);
+            let kib = info["bytes"].as_u64().unwrap() as f64 / 1024.0;
             print(
                 cli,
-                &json!({"path":output,"width":width,"height":height,"bytes":bytes.len()}),
+                &info,
                 &format!(
                     "saved {} ({width}x{height}, {kib:.1} KiB)",
                     output.display()
@@ -1235,6 +1341,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         | Command::Build { .. }
         | Command::Publish(_)
         | Command::Upload(_)
+        | Command::Exec(_)
         | Command::Open { .. }
         | Command::Multi { .. } => {
             unreachable!()

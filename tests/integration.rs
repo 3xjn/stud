@@ -231,6 +231,7 @@ impl Fixture {
         let mut command = hidden_command(env!("CARGO_BIN_EXE_stud"));
         command
             .env("STUD_MCP_BIN", env!("CARGO_BIN_EXE_stud-mock"))
+            .env("STUD_STUDIO_BIN", env!("CARGO_BIN_EXE_stud-mock"))
             .env("STUD_CONTENT_DIR", self.root.join("content"))
             .env("STUD_MULTI_SESSION_FILE", self.root.join("multi-session.json"))
             .env("STUD_MOCK_ROOT", &self.root)
@@ -1461,6 +1462,7 @@ fn mute_doctor_and_bom_crlf_run_normalization() {
     let doc = f.run(&["doctor"]);
     assert_eq!(doc["studio_mcp_status"], "connected");
     assert_eq!(doc["connected_studios"], 1);
+    assert_eq!(doc["headless"], stud::headless::capability_status());
     assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
 
     // Pipe UTF-8 BOM + CRLF Luau code into `stud run -` (both default game context and --plugin)
@@ -1524,6 +1526,9 @@ fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
         port: 54789,
         silent: true,
         muted: true,
+        headless: false,
+        no_graphics: false,
+        viewport: None,
         desktop: Some("stud-multi-54789".into()),
         server_pid: 0,
         server_studio_id: "srv-studio".into(),
@@ -2090,4 +2095,165 @@ fn upload_validates_filters_limits_and_rejects_bad_inputs() {
     assert!(!no_creator.status.success());
     let msg = String::from_utf8_lossy(&no_creator.stdout);
     assert!(msg.contains("missing creator"), "{msg}");
+}
+
+#[test]
+fn exec_native_runs_without_mcp_and_removes_temporary_files() {
+    let f = Fixture::new();
+    f.project();
+    let output = f
+        .command("")
+        .env("STUD_MCP_BIN", f.root.join("missing-mcp"))
+        .args(["headless", "return 42", "--viewport", "800*600"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{value}");
+    assert_eq!(value["engine"], "run_script");
+    assert_eq!(value["vm"], "Edit");
+    assert_eq!(value["result"], 42);
+    assert_eq!(value["output"], json!(["hello"]));
+    assert!(f.audit().is_empty());
+    let launch: Value =
+        serde_json::from_slice(&fs::read(f.root.join("spawn.json")).unwrap()).unwrap();
+    assert_eq!(launch["graphics"], "1");
+    assert_eq!(launch["size"], "800x600");
+    let place = std::path::Path::new(launch["args"][3].as_str().unwrap());
+    assert!(!place.with_extension("rbxl.lock").exists());
+    for i in [3, 5, 7] {
+        assert!(!std::path::Path::new(launch["args"][i].as_str().unwrap()).exists());
+    }
+}
+
+#[test]
+fn exec_reports_errors_and_validates_before_launch() {
+    let f = Fixture::new();
+    let path = f.write("test-place.rbxl", "fixture");
+    for (args, expected) in [
+        (
+            vec!["exec", "--no-graphics", "--snap", "bad.png"],
+            "--snap cannot be combined",
+        ),
+        (vec!["exec"], "provide Luau code/file"),
+        (
+            vec!["exec", "return 42", "--viewport", "1x2"],
+            "invalid viewport",
+        ),
+    ] {
+        let output = f.command("").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(value["error"].as_str().unwrap().contains(expected));
+        assert!(!f.root.join("spawn.json").exists());
+    }
+    let output = f
+        .command("exec-error")
+        .args(["exec", "return 42", "--place", "test-place.rbxl"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"], "script traceback");
+    assert!(path.is_file());
+}
+
+#[test]
+fn exec_play_captures_from_new_matching_studio_and_exits() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let output = f
+        .command("exec-mcp")
+        .args([
+            "exec",
+            "return 42",
+            "-p",
+            "test-place.rbxl",
+            "--vm",
+            "server",
+            "--snap",
+            "frame.jpg",
+            "--pos",
+            "1,2,3",
+            "--look",
+            "0,0,0",
+        ])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{value}");
+    assert_eq!(value["engine"], "mcp");
+    assert_eq!(value["play"], true);
+    assert_eq!(value["vm"], "Server");
+    assert!(value["result"]["code"]
+        .as_str()
+        .unwrap()
+        .contains("Enum.RunContext.Server"));
+    assert_eq!(value["snap"]["width"], 2);
+    assert_eq!(value["snap"]["height"], 1);
+    assert!(fs::read(f.root.join("frame.jpg"))
+        .unwrap()
+        .starts_with(&[0xff, 0xd8]));
+    let launch: Value =
+        serde_json::from_slice(&fs::read(f.root.join("spawn.json")).unwrap()).unwrap();
+    assert_eq!(launch["graphics"], "0");
+    assert!(!stud::desktop::pid_alive(
+        launch["pid"].as_u64().unwrap() as u32
+    ));
+}
+
+#[test]
+fn multi_add_inherits_headless_launch_settings() {
+    let f = Fixture::new();
+    f.write("test.rbxl", "fixture");
+    let run = |args: &[&str]| {
+        let out = f
+            .command("headless-multi")
+            .env("STUD_SERVER_RBXL", f.root.join("server.rbxl"))
+            .args(args)
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{value}");
+        value
+    };
+    let session = run(&[
+        "multi",
+        "start",
+        "test.rbxl",
+        "--clients",
+        "1",
+        "--no-graphics",
+        "--viewport",
+        "960x540",
+        "--timeout",
+        "6s",
+    ]);
+    assert_eq!(session["muted"], true);
+    let added = run(&["multi", "add", "--timeout", "6s"]);
+    assert_eq!(added["clients"].as_array().unwrap().len(), 2);
+    let status = run(&["multi", "status"]);
+    assert_eq!(status["headless"], true);
+    assert_eq!(status["no_graphics"], true);
+    assert_eq!(status["viewport"], "960x540");
+    let stopped = run(&["multi", "stop"]);
+    assert_eq!(stopped["killed_pids"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn exec_native_timeout_terminates_child() {
+    let f = Fixture::new();
+    f.write("place.rbxl", "fixture");
+    let output = f
+        .command("exec-timeout")
+        .args(["exec", "return 42", "-p", "place.rbxl", "--timeout", "1s"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value["error"].as_str().unwrap().contains("timed out"));
+    let launch: Value =
+        serde_json::from_slice(&fs::read(f.root.join("spawn.json")).unwrap()).unwrap();
+    assert!(!stud::desktop::pid_alive(
+        launch["pid"].as_u64().unwrap() as u32
+    ));
 }

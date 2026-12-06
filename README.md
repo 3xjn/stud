@@ -73,6 +73,24 @@ stud snap -o ./frames/preview.png
 stud stop
 ```
 
+### Headless Studio and one-shot scripts
+
+On Windows, `stud open --headless` starts Studio muted on a background desktop and uses the embedded Qt platform driver to keep its viewport rendering offscreen. Use the returned Studio ID with `stud -s <id> snap -o preview.png` to capture that viewport. For scripts or multiplayer tests that need no frames, `--no-graphics` implies headless mode and disables viewport rendering. `--viewport WxH` sets the headless viewport size hint (default `1280x720`, range `64x64` through `7680x4320`). Studio can supply its own window geometry, so check the returned screenshot dimensions when the exact frame size matters. Clients launched by `multi add` inherit the session's settings.
+
+```sh
+stud open game.rbxl --headless --viewport 1600x900
+stud multi start . --clients 2 --no-graphics
+stud exec 'print("ready"); return game.PlaceId' --place game.rbxl --json
+stud headless probe.luau --play --vm server --timeout 2m
+stud exec --play --viewport 1600x900 --snap frames/preview.jpg --pos 8,6,8 --look 0,2,0
+```
+
+`stud exec` (alias `stud headless`) opens a prebuilt place or builds a temporary place from the project, defaulting to the current directory. An Edit script runs through Studio's native `RunScript` task with graphics disabled and needs no StudioMCP connection. Its JSON response includes the return value and captured output lines. Pass a script file, inline code, or `-` for stdin.
+
+`--play`, `--vm client`, `--vm server`, `--snap`, and `--mcp` select the StudioMCP backend. Play defaults to the Client VM. Client and Server scripts run in game context unless you pass `--plugin`. A screenshot can run on its own or after the script and requires graphics. Both engines close the temporary Studio on completion or timeout and remove files created for the run.
+
+`stud doctor` reports the platform capability. Windows uses the embedded driver for Qt 5.15.9 x64 Studio. macOS launches a background process, and Linux requests Qt's offscreen platform for no-graphics launches.
+
 ### Multi-client testing (1 Server + N Clients)
 
 Launch a real local RakNet server and N connected clients from your project or `.rbxl`:
@@ -121,7 +139,8 @@ Pass `-s <id|name|file|role>` (or `--studio`) to target a specific window:
 | `stud publish [target]` | Build and publish a project or prebuilt place via Open Cloud |
 | `stud upload <file\|dir>` | Upload images, audio, or 3D models via Open Cloud Assets API (`--ledger`, `--luau`, `--update`, `--dry-run`) |
 | `stud stage <dir> --ns <name>` | Stage local assets as `rbxasset://<name>/...` |
-| `stud open [target]` | Open a place or project in Studio (`--silent`, `--mute`, `--wait`) |
+| `stud open [target]` | Open a place or project in Studio (`--silent`, `--headless`, `--no-graphics`, `--viewport`, `--mute`, `--wait`) |
+| `stud exec [code\|file\|-]` | Run once in a temporary headless Studio or capture a frame with `--snap` |
 | `stud multi <start\|add\|status\|stop>` | Manage local 1-Server + N-Client multiplayer test sessions |
 | `stud play [--timeout 15s]` | Start a solo playtest and wait for a live DataModel |
 | `stud stop [--timeout 15s]` | Stop a solo playtest and wait for Edit mode |

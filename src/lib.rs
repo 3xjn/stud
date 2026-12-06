@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod desktop;
+pub mod headless;
 pub mod input;
 pub mod mcp_client;
 pub mod multi;

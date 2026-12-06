@@ -23,6 +23,58 @@ fn serve() -> stud::Result<()> {
     }
     let root = std::path::PathBuf::from(env::var_os("STUD_MOCK_ROOT").unwrap());
     let scenario = env::var("STUD_MOCK_SCENARIO").unwrap_or_default();
+    let argv: Vec<_> = env::args().skip(1).collect();
+    if !argv.is_empty() {
+        assert_eq!(env::var("STUD_HEADLESS")?, "1");
+        #[cfg(windows)]
+        assert!(
+            std::path::Path::new(&env::var("QT_QPA_PLATFORM_PLUGIN_PATH")?)
+                .join("qwindows.dll")
+                .is_file()
+        );
+        fs::write(root.join("spawn.json"), json!({"pid": std::process::id(), "args":argv,"graphics":env::var("STUD_HEADLESS_NO_GRAPHICS")?,"size":env::var("STUD_HEADLESS_SIZE")?}).to_string())?;
+        if scenario == "headless-multi" {
+            assert_eq!(env::var("STUD_HEADLESS_NO_GRAPHICS")?, "1");
+            assert_eq!(env::var("STUD_HEADLESS_SIZE")?, "960x540");
+            let role = match argv[1].as_str() {
+                "StartServer" => "server",
+                "StartClient" if root.join("client1").exists() => "client2",
+                "StartClient" => "client1",
+                _ => panic!("unexpected multi launch {argv:?}"),
+            };
+            fs::write(root.join(role), "")?;
+            std::thread::sleep(Duration::from_secs(20));
+            return Ok(());
+        }
+        if argv.len() == 1 || scenario == "exec-timeout" {
+            std::thread::sleep(Duration::from_secs(20));
+            return Ok(());
+        }
+        assert_eq!(argv[0..3], ["-task", "RunScript", "-localPlaceFile"]);
+        let place = std::path::Path::new(&argv[3]);
+        assert!(place.is_file());
+        if place.file_name().unwrap().to_string_lossy().starts_with("stud-exec-") {
+            fs::write(place.with_extension("rbxl.lock"), "")?;
+        }
+        assert_eq!(argv[4], "-runScriptFile");
+        assert!(argv[5].ends_with(".luau"));
+        assert_eq!(argv[6], "-outputFile");
+        assert!(argv[7].ends_with(".log"));
+        assert_eq!(argv[8], "-quitAfterExecution");
+        let wrapper = fs::read_to_string(&argv[5])?;
+        assert!(wrapper.starts_with("--!optimize 2"));
+        assert!(wrapper.contains("return 42"));
+        let payload = if scenario == "exec-error" {
+            json!({"ok":false,"result":"script traceback"})
+        } else {
+            json!({"ok":true,"result":42})
+        };
+        fs::write(
+            &argv[7],
+            format!("> {wrapper}\n__STUD_EXEC_START__\nhello\n__STUD_EXEC_RESULT__:{payload}\n"),
+        )?;
+        return Ok(());
+    }
     let mut playing = scenario == "play";
     let mut initialized = false;
     let mut notified = false;
@@ -63,10 +115,36 @@ fn serve() -> stud::Result<()> {
                 assert!(initialized && notified, "handshake order");
                 let name = request["params"]["name"].as_str().unwrap();
                 let args = &request["params"]["arguments"];
-                if name != "list_roblox_studios" && scenario != "multi" {
+                if name != "list_roblox_studios"
+                    && !matches!(scenario.as_str(), "multi" | "headless-multi")
+                {
                     assert_eq!(args["studio_id"], "mock-studio");
                 }
                 match name {
+                    "list_roblox_studios" if scenario == "exec-mcp" => {
+                        let mut studios = vec![
+                            json!({"id":"existing","name":"existing place","file":"test-place.rbxl"}),
+                        ];
+                        if root.join("spawn.json").exists() {
+                            studios.extend([
+                                json!({"id":"splash","name":null,"mode":"Edit"}),
+                                json!({"id":"unrelated","name":"other","file":"other.rbxl","mode":"Edit"}),
+                                json!({"id":"mock-studio","name":"target","mode":"Edit","file":"TEST-PLACE.RBXL"})
+                            ]);
+                        }
+                        text(json!({"studios":studios}))
+                    }
+                    "list_roblox_studios" if scenario == "headless-multi" => {
+                        let studios: Vec<_> = ["server", "client1", "client2"]
+                            .into_iter()
+                            .filter(|id| root.join(id).exists())
+                            .map(|id| json!({"id":id}))
+                            .collect();
+                        text(json!({"studios":studios}))
+                    }
+                    "execute_luau" if scenario == "headless-multi" => {
+                        text(json!({"name":args["studio_id"],"userId":-1}))
+                    }
                     "list_roblox_studios" if scenario == "multi" => text(json!({"studios":[
                         {"id":"srv-studio","name":null},
                         {"id":"c1-studio","name":null},

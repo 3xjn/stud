@@ -12,13 +12,18 @@ use std::{
 
 /// Every external process, including registry lookups and test children, uses this constructor.
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(program);
+    let command = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut command = command;
         command.creation_flags(0x0800_0000);
+        command
     }
-    command
+    #[cfg(not(windows))]
+    {
+        command
+    }
 }
 
 pub fn content_dir() -> Result<PathBuf> {
@@ -193,10 +198,14 @@ pub struct Client {
     responses: mpsc::Receiver<std::result::Result<Value, String>>,
     stderr: Arc<Mutex<String>>,
     next_id: u64,
+    deadline: Option<Instant>,
     pub timeout: Duration,
 }
 impl Client {
     pub fn connect() -> Result<Self> {
+        Self::connect_until(None)
+    }
+    pub(crate) fn connect_until(deadline: Option<Instant>) -> Result<Self> {
         let binary = discover()?;
         let mut child = hidden_command(&binary)
             .stdin(Stdio::piped())
@@ -269,14 +278,20 @@ impl Client {
             responses,
             stderr,
             next_id: 0,
+            deadline,
             timeout,
         };
         client.request("initialize", json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stud","version":env!("CARGO_PKG_VERSION")}}))?;
         client.send(
             json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
-            Instant::now() + client.timeout,
+            client.request_deadline(),
         )?;
         Ok(client)
+    }
+    fn request_deadline(&self) -> Instant {
+        let per_request = Instant::now() + self.timeout;
+        self.deadline
+            .map_or(per_request, |end| end.min(per_request))
     }
     fn send(&mut self, value: Value, deadline: Instant) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
@@ -292,7 +307,7 @@ impl Client {
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.request_deadline();
         self.send(
             json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
             deadline,
