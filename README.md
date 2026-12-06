@@ -91,6 +91,24 @@ stud exec --play --viewport 1600x900 --snap frames/preview.jpg --pos 8,6,8 --loo
 
 `stud doctor` reports the platform capability. Windows uses the embedded driver for Qt 5.15.9 x64 Studio. macOS launches a background process, and Linux requests Qt's offscreen platform for no-graphics launches.
 
+### Windows CPU, memory, and GPU controls
+
+`open`, `multi start`, and `exec` accept the following switches. Each Studio gets its own limits, including clients launched later with `multi add`.
+
+| Switch | Effect |
+| --- | --- |
+| `--cpus N` | Pin Studio to the first N logical CPUs available to the launcher. |
+| `--cpu-cap 12.5%` | Hard cap on total system CPU capacity per Studio. Percentages use 0.01% increments. |
+| `--max-mem 1.5G` | Limit per-process committed memory. Use bytes or binary M/G suffixes. Minimum 128 MiB. |
+| `--gpu auto\|integrated\|discrete\|warp` | Use normal adapter selection, request the Windows power-saving or high-performance GPU, or force software D3D rendering. |
+
+```sh
+stud multi start . --clients 2 --cpus 2 --cpu-cap 25% --max-mem 2G --no-graphics
+stud exec --gpu warp --snap preview.png
+```
+
+Explicit GPU routing uses a sibling Studio executable with a path-specific Windows preference. It requires write access to the Studio directory and the current user's graphics registry settings. The original Studio executable keeps its usual preference. A non-auto GPU requires graphics and selects the StudioMCP backend for `exec`, including Edit scripts. Requested OS controls must succeed for launch to proceed. JSON reports use `limits.cpus`, `cpu_cap_bp` (hundredths of a percent), `max_mem_bytes`, and `gpu`.
+
 ### Multi-client testing (1 Server + N Clients)
 
 Launch a real local RakNet server and N connected clients from your project or `.rbxl`:

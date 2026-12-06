@@ -1,3 +1,4 @@
+pub use crate::limits::ResourceArgs;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
@@ -59,6 +60,8 @@ pub enum Command {
     },
     /// Open a place file or project in Roblox Studio (optionally on a silent background desktop).
     Open {
+        #[command(flatten)]
+        limits: ResourceArgs,
         /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
         target: Option<PathBuf>,
         /// Run Studio on an isolated silent background desktop (Windows) and mute audio.
@@ -178,6 +181,8 @@ pub enum MultiCommand {
 
 #[derive(Args, Debug)]
 pub struct ExecArgs {
+    #[command(flatten)]
+    pub limits: ResourceArgs,
     /// Inline Luau, a .lua/.luau file, or - for stdin (optional when --snap is used).
     pub code: Option<String>,
     /// Project file, directory, or prebuilt .rbxl/.rbxlx file (defaults to ".").
@@ -217,6 +222,8 @@ pub struct ExecArgs {
 
 #[derive(Args, Debug)]
 pub struct MultiStartArgs {
+    #[command(flatten)]
+    pub limits: ResourceArgs,
     /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
     pub target: Option<PathBuf>,
     /// Number of local test clients to connect (1..=8).

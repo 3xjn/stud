@@ -28,6 +28,8 @@ pub struct MultiClient {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultiSession {
+    #[serde(default, skip_serializing_if = "crate::limits::ResourceArgs::is_empty")]
+    pub limits: crate::limits::ResourceArgs,
     pub place: String,
     pub port: u16,
     #[serde(default)]
@@ -309,6 +311,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
     if args.clients == 0 || args.clients > 8 {
         return Err("--clients must be between 1 and 8".into());
     }
+    args.limits.validate(args.no_graphics)?;
     let headless = args.headless || args.no_graphics;
     let viewport = args
         .viewport
@@ -396,6 +399,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
         desktop_spec: desktop_spec.as_deref(),
         env_overrides: &env,
         hide_window: args.no_graphics,
+        limits: args.limits,
     };
 
     let boot_result: Result<MultiSession> = (|| {
@@ -466,6 +470,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
             port,
             headless,
             no_graphics: args.no_graphics,
+            limits: args.limits,
             viewport: args.viewport.clone(),
             silent: args.silent,
             muted: should_mute,
@@ -501,8 +506,9 @@ pub fn add_clients(count: usize, timeout: Duration) -> Result<MultiSession> {
     if count == 0 || count > 8 {
         return Err("--count must be between 1 and 8".into());
     }
-    let mut session = load_session()
-        .ok_or("no active stud multi session; start one with `stud multi start`")?;
+    let mut session =
+        load_session().ok_or("no active stud multi session; start one with `stud multi start`")?;
+    session.limits.validate(session.no_graphics)?;
     if !desktop::pid_alive(session.server_pid) {
         return Err("the stud multi server process is no longer running; run `stud multi stop` and start a fresh session".into());
     }
@@ -553,6 +559,7 @@ pub fn add_clients(count: usize, timeout: Duration) -> Result<MultiSession> {
         desktop_spec: desktop_spec.as_deref(),
         env_overrides: &env,
         hide_window: session.no_graphics,
+        limits: session.limits,
     };
     let mut new_pids = Vec::with_capacity(count);
     for i in 0..count {
@@ -631,6 +638,10 @@ pub fn status_value() -> Value {
     let Some(session) = load_session() else {
         return json!({"active": false});
     };
+    status_for(&session)
+}
+
+pub(crate) fn status_for(session: &MultiSession) -> Value {
     let server_alive = desktop::pid_alive(session.server_pid);
     let clients = session
         .clients
@@ -647,7 +658,7 @@ pub fn status_value() -> Value {
             })
         })
         .collect::<Vec<_>>();
-    json!({
+    let mut report = json!({
         "active": server_alive || clients.iter().any(|c| c["alive"].as_bool().unwrap_or(false)),
         "place": session.place,
         "port": session.port,
@@ -662,5 +673,7 @@ pub fn status_value() -> Value {
             "studio_id": session.server_studio_id,
         },
         "clients": clients,
-    })
+    });
+    session.limits.report(&mut report);
+    report
 }

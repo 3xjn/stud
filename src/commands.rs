@@ -589,6 +589,9 @@ fn format_multi_session(session: &multi::MultiSession) -> String {
         ),
         if session.muted { ", muted" } else { "" },
     )];
+    if !session.limits.is_empty() {
+        lines.push(format!("  limits: {}", session.limits.summary()));
+    }
     if let Some(d) = &session.desktop {
         lines.push(format!("  desktop:  {d}"));
     }
@@ -740,6 +743,7 @@ fn wait_for_open(
 
 fn run_open(
     cli: &Cli,
+    limits: crate::limits::ResourceArgs,
     target: Option<&Path>,
     silent: bool,
     effective_headless: bool,
@@ -749,6 +753,7 @@ fn run_open(
     wait: bool,
     timeout: Duration,
 ) -> Result<()> {
+    limits.validate(no_graphics)?;
     let studio_exe = mcp_client::studio_bin()?;
     let dims = viewport.map(headless::parse_viewport).transpose()?;
     let env = if effective_headless {
@@ -814,6 +819,7 @@ fn run_open(
             desktop_spec: desktop_spec.as_deref(),
             env_overrides: &env,
             hide_window: no_graphics,
+            limits,
         },
     )?;
 
@@ -837,7 +843,7 @@ fn run_open(
     drop(guard);
 
     let modes = mode_summary(effective_headless, no_graphics, viewport);
-    let text = match &studio_id {
+    let mut text = match &studio_id {
         Some(sid) => format!(
             "opened {} -> {sid} (pid {pid}{modes}{}{})",
             place_path.display(),
@@ -862,6 +868,10 @@ fn run_open(
     });
     if let Some(viewport) = viewport {
         report["viewport"] = json!(viewport);
+    }
+    limits.report(&mut report);
+    if !limits.is_empty() {
+        text.push_str(&format!("\n  limits: {}", limits.summary()));
     }
     print(cli, &report, &text);
     Ok(())
@@ -939,6 +949,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         return exec::run(cli, args);
     }
     if let Command::Open {
+        limits,
         target,
         silent,
         headless,
@@ -951,6 +962,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
     {
         return run_open(
             cli,
+            *limits,
             target.as_deref(),
             *silent,
             *headless || *no_graphics,
@@ -980,8 +992,12 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                 );
             }
             MultiCommand::Status => {
-                let status = multi::status_value();
-                if status["active"].as_bool().unwrap_or(false) {
+                let session = multi::load_session();
+                let status = session
+                    .as_ref()
+                    .map(multi::status_for)
+                    .unwrap_or_else(|| json!({"active":false}));
+                let mut lines = if status["active"].as_bool().unwrap_or(false) {
                     let mut lines = vec![format!(
                         "multi session active on 127.0.0.1:{} ({}{})",
                         status["port"],
@@ -1010,10 +1026,14 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                             ));
                         }
                     }
-                    print(cli, &status, &lines.join("\n"));
+                    lines
                 } else {
-                    print(cli, &status, "no active multi-client session");
+                    vec!["no active multi-client session".into()]
+                };
+                if let Some(session) = session.filter(|s| !s.limits.is_empty()) {
+                    lines.push(format!("  limits: {}", session.limits.summary()));
                 }
+                print(cli, &status, &lines.join("\n"));
             }
             MultiCommand::Stop => {
                 let report = multi::stop()?;

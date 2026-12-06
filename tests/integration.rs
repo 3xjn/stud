@@ -1522,6 +1522,7 @@ fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
     fs::write(&srv_bak, b"original-server-rbxl").unwrap();
 
     let session = stud::multi::MultiSession {
+        limits: Default::default(),
         place: "demo.rbxl".into(),
         port: 54789,
         silent: true,
@@ -2104,7 +2105,20 @@ fn exec_native_runs_without_mcp_and_removes_temporary_files() {
     let output = f
         .command("")
         .env("STUD_MCP_BIN", f.root.join("missing-mcp"))
-        .args(["headless", "return 42", "--viewport", "800*600"])
+        .args([
+            "headless",
+            "return 42",
+            "--viewport",
+            "800*600",
+            "--cpus",
+            "1",
+            "--cpu-cap",
+            "12.5%",
+            "--max-mem",
+            "1.5G",
+            "--gpu",
+            "auto",
+        ])
         .output()
         .unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -2118,6 +2132,14 @@ fn exec_native_runs_without_mcp_and_removes_temporary_files() {
         serde_json::from_slice(&fs::read(f.root.join("spawn.json")).unwrap()).unwrap();
     assert_eq!(launch["graphics"], "1");
     assert_eq!(launch["size"], "800x600");
+    assert_eq!(
+        value["limits"],
+        json!({"cpus":1,"cpu_cap_bp":1250,"max_mem_bytes":1610612736,"gpu":"auto"})
+    );
+    assert_eq!(
+        launch["limits"],
+        json!({"cpus":"1","cpu_cap_bp":"1250","max_mem_bytes":"1610612736","gpu":"auto"})
+    );
     let place = std::path::Path::new(launch["args"][3].as_str().unwrap());
     assert!(!place.with_extension("rbxl.lock").exists());
     for i in [3, 5, 7] {
@@ -2225,6 +2247,14 @@ fn multi_add_inherits_headless_launch_settings() {
         "--no-graphics",
         "--viewport",
         "960x540",
+        "--cpus",
+        "1",
+        "--cpu-cap",
+        "25",
+        "--max-mem",
+        "768MiB",
+        "--gpu",
+        "auto",
         "--timeout",
         "6s",
     ]);
@@ -2235,6 +2265,17 @@ fn multi_add_inherits_headless_launch_settings() {
     assert_eq!(status["headless"], true);
     assert_eq!(status["no_graphics"], true);
     assert_eq!(status["viewport"], "960x540");
+    let expected = json!({"cpus":1,"cpu_cap_bp":2500,"max_mem_bytes":805306368,"gpu":"auto"});
+    for report in [session, added, status] {
+        assert_eq!(report["limits"], expected);
+    }
+    for role in ["server", "client1", "client2"] {
+        let spawn: Value = serde_json::from_slice(&fs::read(f.root.join(role)).unwrap()).unwrap();
+        assert_eq!(
+            spawn["limits"],
+            json!({"cpus":"1","cpu_cap_bp":"2500","max_mem_bytes":"805306368","gpu":"auto"})
+        );
+    }
     let stopped = run(&["multi", "stop"]);
     assert_eq!(stopped["killed_pids"].as_array().unwrap().len(), 3);
 }
@@ -2256,4 +2297,115 @@ fn exec_native_timeout_terminates_child() {
     assert!(!stud::desktop::pid_alive(
         launch["pid"].as_u64().unwrap() as u32
     ));
+}
+
+#[test]
+fn requested_gpu_routes_edit_exec_via_mcp_and_is_reported_by_open() {
+    for (scenario, args, mode) in [
+        (
+            "exec-mcp",
+            vec![
+                "exec",
+                "return 42",
+                "-p",
+                "test-place.rbxl",
+                "--gpu",
+                "software",
+            ],
+            "warp",
+        ),
+        (
+            "limits-open",
+            vec![
+                "open",
+                "test-place.rbxl",
+                "--headless",
+                "--gpu",
+                "dgpu",
+                "--cpus",
+                "1",
+            ],
+            "discrete",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.write("test-place.rbxl", "fixture");
+        let out = f.command(scenario).args(args).output().unwrap();
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{value}");
+        assert_eq!(value["limits"]["gpu"], mode);
+        let spawn: Value =
+            serde_json::from_slice(&fs::read(f.root.join("spawn.json")).unwrap()).unwrap();
+        assert_eq!(spawn["limits"]["gpu"], mode);
+        assert_eq!(spawn["graphics"], "0");
+        if scenario == "exec-mcp" {
+            assert_eq!(value["engine"], "mcp");
+            assert_eq!(value["vm"], "Edit");
+        } else {
+            assert_eq!(spawn["limits"]["cpus"], "1");
+            assert_eq!(value["studio_id"], "mock-studio");
+        }
+    }
+}
+
+#[test]
+fn invalid_resource_requests_fail_before_spawn() {
+    let f = Fixture::new();
+    for (args, error) in [
+        (
+            vec!["open", "--no-graphics", "--gpu", "igpu"],
+            "--gpu cannot be combined with --no-graphics",
+        ),
+        (
+            vec!["multi", "start", "--no-graphics", "--gpu", "warp"],
+            "--gpu cannot be combined",
+        ),
+        (
+            vec![
+                "exec",
+                "return 42",
+                "--no-graphics",
+                "--gpu",
+                "high-performance",
+            ],
+            "--gpu cannot be combined",
+        ),
+        (vec!["exec", "return 42", "--cpus", "0"], "--cpus"),
+        (vec!["open", "--cpus", "4294967295"], "--cpus"),
+        (vec!["open", "--cpu-cap", "NaN"], "percentage"),
+        (vec!["open", "--max-mem", "2"], "2G"),
+    ] {
+        let out = f.command("").args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .contains(error));
+        assert!(!f.root.join("spawn.json").exists());
+        assert!(f.audit().is_empty());
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn real_resource_requests_require_windows() {
+    let f = Fixture::new();
+    for args in [
+        ["--cpus", "1"],
+        ["--gpu", "warp"],
+        ["--max-mem", "512M"],
+        ["--cpu-cap", "50%"],
+    ] {
+        let out = f
+            .command("")
+            .env_remove("STUD_MOCK_ROOT")
+            .arg("open")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("supported on Windows only"));
+    }
 }

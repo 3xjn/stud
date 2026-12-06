@@ -32,7 +32,18 @@ fn serve() -> stud::Result<()> {
                 .join("qwindows.dll")
                 .is_file()
         );
-        fs::write(root.join("spawn.json"), json!({"pid": std::process::id(), "args":argv,"graphics":env::var("STUD_HEADLESS_NO_GRAPHICS")?,"size":env::var("STUD_HEADLESS_SIZE")?}).to_string())?;
+        let limits = json!({
+            "cpus": env::var("STUD_LIMIT_CPUS").ok(),
+            "cpu_cap_bp": env::var("STUD_LIMIT_CPU_CAP_BP").ok(),
+            "max_mem_bytes": env::var("STUD_LIMIT_MAX_MEM").ok(),
+            "gpu": env::var("STUD_LIMIT_GPU").ok(),
+        });
+        let spawn = json!({"pid": std::process::id(), "args": argv, "limits": limits,
+            "graphics":env::var("STUD_HEADLESS_NO_GRAPHICS")?, "size":env::var("STUD_HEADLESS_SIZE")?});
+        fs::write(root.join("spawn.json"), spawn.to_string())?;
+        if scenario == "limits-open" {
+            return Ok(());
+        }
         if scenario == "headless-multi" {
             assert_eq!(env::var("STUD_HEADLESS_NO_GRAPHICS")?, "1");
             assert_eq!(env::var("STUD_HEADLESS_SIZE")?, "960x540");
@@ -42,7 +53,7 @@ fn serve() -> stud::Result<()> {
                 "StartClient" => "client1",
                 _ => panic!("unexpected multi launch {argv:?}"),
             };
-            fs::write(root.join(role), "")?;
+            fs::write(root.join(role), spawn.to_string())?;
             std::thread::sleep(Duration::from_secs(20));
             return Ok(());
         }
@@ -121,7 +132,9 @@ fn serve() -> stud::Result<()> {
                     assert_eq!(args["studio_id"], "mock-studio");
                 }
                 match name {
-                    "list_roblox_studios" if scenario == "exec-mcp" => {
+                    "list_roblox_studios"
+                        if matches!(scenario.as_str(), "exec-mcp" | "limits-open") =>
+                    {
                         let mut studios = vec![
                             json!({"id":"existing","name":"existing place","file":"test-place.rbxl"}),
                         ];

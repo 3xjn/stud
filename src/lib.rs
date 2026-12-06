@@ -3,6 +3,7 @@ pub mod commands;
 pub mod desktop;
 pub mod headless;
 pub mod input;
+pub mod limits;
 pub mod mcp_client;
 pub mod multi;
 mod place;

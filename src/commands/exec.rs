@@ -143,11 +143,13 @@ fn native(
             .into());
     }
     if cli.json {
-        println!(
-            "{}",
-            json!({"ok":true,"engine":"run_script","vm":"Edit","result":result,"output":output,"elapsed_ms":start.elapsed().as_millis()})
-        );
+        let mut report = json!({"ok":true,"engine":"run_script","vm":"Edit","result":result,"output":output,"elapsed_ms":start.elapsed().as_millis()});
+        opts.limits.report(&mut report);
+        println!("{report}");
     } else {
+        if !opts.limits.is_empty() {
+            println!("limits: {}", opts.limits.summary());
+        }
         for line in output {
             println!("{line}");
         }
@@ -165,6 +167,7 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 }
 
 pub(super) fn run(cli: &Cli, args: &ExecArgs) -> Result<()> {
+    args.limits.validate(args.no_graphics)?;
     let start = Instant::now();
     let deadline = start + args.timeout;
     if args.no_graphics && args.snap.is_some() {
@@ -210,12 +213,13 @@ pub(super) fn run(cli: &Cli, args: &ExecArgs) -> Result<()> {
         place::build(target, &temp.0)?;
         temp.0.clone()
     };
-    let fast = !play && args.snap.is_none() && !args.mcp;
+    let fast = !play && args.snap.is_none() && !args.mcp && !args.limits.routes_gpu();
     let env = headless::env_overrides(&exe, fast || args.no_graphics, dims)?;
     let mut opts = SpawnOptions {
         desktop_spec: None,
         env_overrides: &env,
         hide_window: fast || args.no_graphics,
+        limits: args.limits,
     };
     if fast {
         return native(
@@ -265,11 +269,12 @@ pub(super) fn run(cli: &Cli, args: &ExecArgs) -> Result<()> {
     if let Some(out) = &args.snap {
         summary.push_str(&format!("\nsaved {}", out.display()));
     }
-    print(
-        cli,
-        &json!({"ok":true,"engine":"mcp","vm":vm,"play":play,"result":result,"snap":snap,"elapsed_ms":start.elapsed().as_millis()}),
-        &summary,
-    );
+    let mut report = json!({"ok":true,"engine":"mcp","vm":vm,"play":play,"result":result,"snap":snap,"elapsed_ms":start.elapsed().as_millis()});
+    args.limits.report(&mut report);
+    if !args.limits.is_empty() {
+        summary.push_str(&format!("\nlimits: {}", args.limits.summary()));
+    }
+    print(cli, &report, &summary);
     Ok(())
 }
 

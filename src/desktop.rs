@@ -80,6 +80,7 @@ pub struct SpawnOptions<'a> {
     pub desktop_spec: Option<&'a str>,
     pub env_overrides: &'a [(String, String)],
     pub hide_window: bool,
+    pub limits: crate::limits::ResourceArgs,
 }
 
 pub(crate) struct StudioProcess {
@@ -91,8 +92,25 @@ pub(crate) struct StudioProcess {
 }
 
 pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<StudioProcess> {
+    opts.limits.validate(false)?;
+    let mut env = opts.env_overrides.to_vec();
+    opts.limits.extend_env(&mut env);
+    let opts = SpawnOptions {
+        env_overrides: &env,
+        ..opts
+    };
     #[cfg(windows)]
     {
+        let routed;
+        let exe = match opts.limits.gpu {
+            Some(mode)
+                if opts.limits.routes_gpu() && std::env::var_os("STUD_MOCK_ROOT").is_none() =>
+            {
+                routed = crate::limits::gpu::executable(exe, mode)?;
+                &routed
+            }
+            _ => exe,
+        };
         win32::spawn_process(exe, args, opts)
     }
     #[cfg(not(windows))]
@@ -247,6 +265,7 @@ mod win32 {
     const GENERIC_ALL: u32 = 0x1000_0000;
     const UOI_NAME: i32 = 2;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0400;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     const STARTF_USESHOWWINDOW: u32 = 1;
@@ -531,6 +550,11 @@ mod win32 {
                 ptr::null_mut(),
                 0,
                 CREATE_NEW_PROCESS_GROUP
+                    | if opts.limits.has_job() {
+                        CREATE_SUSPENDED
+                    } else {
+                        0
+                    }
                     | if block.is_empty() {
                         0
                     } else {
@@ -554,15 +578,18 @@ mod win32 {
             )
             .into());
         }
-        unsafe {
-            if !pi.h_thread.is_null() {
-                CloseHandle(pi.h_thread);
+        let thread = unsafe { OwnedHandle::from_raw_handle(pi.h_thread) };
+        let handle = unsafe { OwnedHandle::from_raw_handle(pi.h_process) };
+        if opts.limits.has_job() {
+            if let Err(e) = crate::limits::job::apply(&handle, &thread, &opts.limits) {
+                terminate(&handle);
+                return Err(e);
             }
-            Ok(StudioProcess {
-                pid: pi.dw_process_id,
-                handle: OwnedHandle::from_raw_handle(pi.h_process),
-            })
         }
+        Ok(StudioProcess {
+            pid: pi.dw_process_id,
+            handle,
+        })
     }
 
     pub fn pid_alive(pid: u32) -> bool {
