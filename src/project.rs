@@ -464,14 +464,15 @@ fn walk_tree(
     Ok(())
 }
 pub fn singleton_class(path: &[String]) -> Option<&'static str> {
-    if path.len() == 2 && path[0] == "StarterPlayer" {
-        match path[1].as_str() {
-            "StarterPlayerScripts" => Some("StarterPlayerScripts"),
-            "StarterCharacterScripts" => Some("StarterCharacterScripts"),
-            _ => None,
-        }
-    } else {
-        None
+    if path.len() != 2 {
+        return None;
+    }
+    match (path[0].as_str(), path[1].as_str()) {
+        ("StarterPlayer", "StarterPlayerScripts") => Some("StarterPlayerScripts"),
+        ("StarterPlayer", "StarterCharacterScripts") => Some("StarterCharacterScripts"),
+        // Workspace always has a Terrain that cannot be destroyed or recreated.
+        ("Workspace", "Terrain") => Some("Terrain"),
+        _ => None,
     }
 }
 fn default_class(path: &[String]) -> String {

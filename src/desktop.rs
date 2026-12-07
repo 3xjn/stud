@@ -91,7 +91,20 @@ pub(crate) struct StudioProcess {
     child: std::process::Child,
 }
 
+/// Starts a Studio that stud owns and stops itself (exec, blocking runs).
 pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<StudioProcess> {
+    launch_with(exe, args, opts, false)
+}
+
+/// `detach` starts Studio outside the caller's Windows job object where the job
+/// allows it, so a Studio from `stud open` or `stud multi` outlives a shell,
+/// CI step or agent runner that kills its job's processes on exit.
+fn launch_with(
+    exe: &Path,
+    args: &[String],
+    opts: SpawnOptions<'_>,
+    #[cfg_attr(not(windows), allow(unused_variables))] detach: bool,
+) -> Result<StudioProcess> {
     opts.limits.validate(false)?;
     let mut env = opts.env_overrides.to_vec();
     opts.limits.extend_env(&mut env);
@@ -111,7 +124,7 @@ pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Res
             }
             _ => exe,
         };
-        win32::spawn_process(exe, args, opts)
+        win32::spawn_process(exe, args, opts, detach)
     }
     #[cfg(not(windows))]
     {
@@ -163,7 +176,7 @@ impl StudioProcess {
 }
 
 pub fn spawn_studio_with(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<u32> {
-    Ok(launch(exe, args, opts)?.pid)
+    Ok(launch_with(exe, args, opts, true)?.pid)
 }
 
 pub fn run_studio_blocking(
@@ -267,6 +280,8 @@ mod win32 {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0400;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     const STARTF_USESHOWWINDOW: u32 = 1;
     const PROCESS_TERMINATE: u32 = 0x0001;
@@ -496,6 +511,7 @@ mod win32 {
         exe: &Path,
         args: &[String],
         opts: SpawnOptions<'_>,
+        detach: bool,
     ) -> Result<StudioProcess> {
         let exe_str = exe.to_string_lossy();
         let mut cmdline = quote_win32_arg(&exe_str);
@@ -542,36 +558,57 @@ mod win32 {
             dw_process_id: 0,
             dw_thread_id: 0,
         };
-        let ok = unsafe {
-            CreateProcessW(
-                app_wide.as_ptr(),
-                cmd_wide.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-                CREATE_NEW_PROCESS_GROUP
-                    | if opts.limits.has_job() {
-                        CREATE_SUSPENDED
-                    } else {
-                        0
-                    }
-                    | if block.is_empty() {
-                        0
-                    } else {
-                        CREATE_UNICODE_ENVIRONMENT
-                    },
-                if block.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    block.as_mut_ptr().cast()
-                },
-                ptr::null(),
-                &mut si,
-                &mut pi,
-            )
+        let flags = CREATE_NEW_PROCESS_GROUP
+            | if opts.limits.has_job() {
+                CREATE_SUSPENDED
+            } else {
+                0
+            }
+            | if block.is_empty() {
+                0
+            } else {
+                CREATE_UNICODE_ENVIRONMENT
+            };
+        // A job that forbids breakaway rejects the flag with ERROR_ACCESS_DENIED;
+        // Studio then starts inside it as before.
+        let attempts: &[u32] = if detach {
+            &[flags | CREATE_BREAKAWAY_FROM_JOB, flags]
+        } else {
+            &[flags]
         };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
+        let original_cmd = cmd_wide.clone();
+        let mut err = 0;
+        for (i, &attempt) in attempts.iter().enumerate() {
+            // CreateProcessW may modify the command line buffer in place.
+            cmd_wide.clone_from(&original_cmd);
+            let ok = unsafe {
+                CreateProcessW(
+                    app_wide.as_ptr(),
+                    cmd_wide.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    attempt,
+                    if block.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        block.as_mut_ptr().cast()
+                    },
+                    ptr::null(),
+                    &mut si,
+                    &mut pi,
+                )
+            };
+            if ok != 0 {
+                err = 0;
+                break;
+            }
+            err = unsafe { GetLastError() };
+            if err != ERROR_ACCESS_DENIED || i + 1 == attempts.len() {
+                break;
+            }
+        }
+        if err != 0 {
             return Err(format!(
                 "CreateProcessW failed for {} (Win32 error {err})",
                 exe.display()

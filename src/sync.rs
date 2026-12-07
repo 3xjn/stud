@@ -50,6 +50,23 @@ local function fp(n)
  local s=if n:IsA('LuaSourceContainer') then n.Source else ''
  return n.ClassName..':'..#s..':'..hash(s)
 end
+-- Many engine number properties are float32 (Workspace.Gravity reads back as
+-- 196.1999969 for 196.2), so fractional numbers compare at that precision.
+local function f32(x) local b=buffer.create(4);buffer.writef32(b,0,x);return buffer.readf32(b,0) end
+local function same(a,b)
+ if a==b then return true end
+ if type(a)~='number' or type(b)~='number' then return false end
+ if a%1==0 and b%1==0 then return false end
+ return f32(a)==f32(b)
+end
+-- Returns value,false; or nil,true when Studio denies this thread access to the
+-- property (e.g. Lighting.Technology needs RobloxScript). Other errors, such as
+-- unknown property names, read as nil so the write reports them.
+local function get(n,name)
+ local ok,v=pcall(function() return n[name] end)
+ if ok then return v,false end
+ return nil,string.find(tostring(v),'lacking capability',1,true)~=nil
+end
 "#;
 
 #[derive(Debug, Default, Serialize)]
@@ -60,6 +77,8 @@ pub struct Summary {
     pub removed: usize,
     pub hot_updated: usize,
     pub hot_missing: usize,
+    /// Properties left unsynced because Studio's MCP thread cannot access them.
+    pub skipped: Vec<String>,
     pub dry_run: bool,
     pub elapsed_ms: u128,
 }
@@ -68,7 +87,9 @@ pub fn fingerprint_code(project: &Project) -> Result<String> {
     // Return compact fingerprints for all existing descendants of mapped roots,
     // and property equality flags only for properties owned by the project.
     let mut code = String::from(HELPERS);
-    code.push_str("\n-- stud:fingerprint\nlocal out={fingerprints={},properties={},paths={}}\n");
+    code.push_str(
+        "\n-- stud:fingerprint\nlocal out={fingerprints={},properties={},paths={},unreadable={}}\n",
+    );
     code.push_str("local roots=");
     code.push_str(&project::literal(&json!(project.roots))?);
     code.push_str(r#"
@@ -89,16 +110,22 @@ for _,p in roots do local n=find(p);if n then walk(n,p) end end
             continue;
         }
         let path = project::literal(&json!(node.path))?;
-        code.push_str(&format!("do local n=find({path});local ok=n~=nil\n"));
+        code.push_str(&format!(
+            "do local n=find({path});local ok=n~=nil;local skipped={{}}\n"
+        ));
         for (name, value) in &node.properties {
-            code.push_str(&format!("if ok then local success,equal=pcall(function() return n[{}]=={} end);ok=success and equal end\n",project::quote(name),project::property(name,value)?));
+            let quoted = project::quote(name);
+            code.push_str(&format!(
+                "if n then local v,denied=get(n,{quoted});if denied then table.insert(skipped,{quoted}) elseif not same(v,{}) then ok=false end end\n",
+                project::property(name, value)?
+            ));
         }
         for (name, value) in &node.attributes {
             code.push_str(&format!("if ok then local success,equal=pcall(function() return n:GetAttribute({})=={} end);ok=success and equal end\n", project::quote(name), project::literal(value)?));
         }
+        let key = project::quote(&node.key());
         code.push_str(&format!(
-            "out.properties[{}]=ok end\n",
-            project::quote(&node.key())
+            "out.properties[{key}]=ok;if #skipped>0 then out.unreadable[{key}]=skipped end end\n"
         ));
     }
     let token = project::quote(&format!(
@@ -215,6 +242,8 @@ pub fn sync(
     let snapshot = read_snapshot(client, studio, initial)?;
     let fingerprints = snapshot.get("fingerprints").and_then(Value::as_object);
     let props = snapshot.get("properties");
+    // Luau encodes an empty table as [], so a missing object means none.
+    let unreadable = snapshot.get("unreadable").and_then(Value::as_object);
     let mut summary = Summary {
         dry_run,
         ..Summary::default()
@@ -222,6 +251,33 @@ pub fn sync(
     let mut changed = Vec::new();
     for node in &project.nodes {
         let key = node.key();
+        let denied = unreadable
+            .and_then(|u| u.get(&key))
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        // Writing a property this thread cannot read fails the same way and
+        // aborts the batch, so leave it to the place file and report it.
+        let node = if denied.is_empty() {
+            node.clone()
+        } else {
+            for name in &denied {
+                summary.skipped.push(if key.is_empty() {
+                    (*name).to_owned()
+                } else {
+                    format!("{key}.{name}")
+                });
+            }
+            let mut node = node.clone();
+            node.properties
+                .retain(|name, _| !denied.contains(name.as_str()));
+            node
+        };
         let old = fingerprints
             .and_then(|f| f.get(&key))
             .and_then(Value::as_str);
@@ -235,7 +291,7 @@ pub fn sync(
             } else {
                 summary.added += 1;
             }
-            changed.push(node.clone());
+            changed.push(node);
         } else {
             summary.unchanged += 1;
         }
@@ -330,9 +386,18 @@ local function ensure(p,class)
   assert(n.ClassName==class,'service class mismatch: '..p[#p]);return n
  end
  if n and n.ClassName~=class then
-  local old=n;n=Instance.new(class);n.Name=p[#p];old.Name='__stud_replacing_'..p[#p];n.Parent=parent
+  -- Parent the replacement only once the old instance is gone. Some
+  -- instances (Terrain) cannot be destroyed; restore their children and
+  -- fail without leaving a duplicate behind.
+  local old=n;n=Instance.new(class);n.Name=p[#p]
   local moved=0;for _,child in old:GetChildren() do child.Parent=n;moved+=1;if moved%60==0 then task.wait() end end
-  old:Destroy()
+  local destroyed,err=pcall(old.Destroy,old)
+  if not destroyed then
+   for _,child in n:GetChildren() do child.Parent=old end
+   n:Destroy()
+   error('cannot replace '..old:GetFullName()..' ('..old.ClassName..') with '..class..': '..tostring(err),0)
+  end
+  n.Parent=parent
  end
  if not n then n=Instance.new(class);n.Name=p[#p];n.Parent=parent end
  return n
