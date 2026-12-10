@@ -931,6 +931,68 @@ fn sync_diffs_ground_truth_properties_force_and_manual_edits() {
     assert_eq!(changed["changed"], 2);
 }
 #[test]
+fn sync_skips_properties_studio_denies_and_compares_float32() {
+    let f = Fixture::new();
+    let path = f.write("default.project.json", r#"{"tree":{"$className":"DataModel","Lighting":{"$className":"Lighting","$properties":{"Technology":"Future","Brightness":2}},"Workspace":{"$className":"Workspace","$properties":{"Gravity":196.2}}}}"#);
+    let p = project::load(&path).unwrap();
+    let fingerprint = sync::fingerprint_code(&p).unwrap();
+    assert!(full_moon::parse(&fingerprint).is_ok());
+    assert!(fingerprint.contains(
+        "local v,denied=get(n,\"Technology\");if denied then table.insert(skipped,\"Technology\") elseif not same(v,Enum[\"Technology\"][\"Future\"]) then ok=false end"
+    ));
+    assert!(fingerprint.contains("not same(v,196.2)"));
+    assert!(fingerprint.contains("'lacking capability'"));
+    let fingerprints = sync::desired_fingerprints(&p);
+    // Technology is unreadable; everything else on Lighting matches.
+    f.write("snapshot.json", &json!({"fingerprints":fingerprints,"properties":{"Lighting":true,"Workspace":true},"paths":{},"unreadable":{"Lighting":["Technology"]}}).to_string());
+    let same = f.run(&["sync"]);
+    assert_eq!(same["changed"], 0);
+    assert_eq!(same["unchanged"], p.nodes.len());
+    assert_eq!(same["skipped"], json!(["Lighting.Technology"]));
+    // Brightness differs: Lighting is rewritten without the denied property.
+    f.write("snapshot.json", &json!({"fingerprints":fingerprints,"properties":{"Lighting":false,"Workspace":true},"paths":{},"unreadable":{"Lighting":["Technology"]}}).to_string());
+    let changed = f.run(&["sync"]);
+    assert_eq!(changed["changed"], 1);
+    let writes = f
+        .audit()
+        .iter()
+        .filter_map(|c| c["params"]["arguments"]["code"].as_str().map(str::to_owned))
+        .filter(|code| code.contains("-- stud:apply"))
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].contains("n[\"Brightness\"]=2"));
+    assert!(!writes[0].contains("n[\"Technology\"]"));
+    // An empty Luau table encodes as []; that must read as nothing skipped.
+    f.write("snapshot.json", &json!({"fingerprints":fingerprints,"properties":{"Lighting":true,"Workspace":true},"paths":{},"unreadable":[]}).to_string());
+    assert_eq!(f.run(&["sync"])["skipped"], json!([]));
+}
+#[test]
+fn terrain_is_inferred_and_class_replacement_rolls_back() {
+    let f = Fixture::new();
+    let path = f.write("default.project.json", r#"{"tree":{"$className":"DataModel","Workspace":{"$className":"Workspace","Terrain":{"$properties":{"Decoration":true}},"Holder":{"$path":"src"}}}}"#);
+    f.write("src/init.luau", "return {}\n");
+    let p = project::load(&path).unwrap();
+    let terrain = p
+        .nodes
+        .iter()
+        .find(|n| n.key() == "Workspace.Terrain")
+        .unwrap();
+    assert_eq!(terrain.class, "Terrain");
+    assert_eq!(
+        project::singleton_class(&["Workspace".into(), "Terrain".into()]),
+        Some("Terrain")
+    );
+    let writes = sync::batches(&p.nodes, &[], false).unwrap();
+    assert!(full_moon::parse(&writes[0]).is_ok());
+    // The replacement is parented only after the old instance is destroyed,
+    // and a failed Destroy() restores children and removes the replacement.
+    let apply = &writes[0];
+    let destroy = apply.find("pcall(old.Destroy,old)").unwrap();
+    assert!(apply.find("n.Parent=parent\n end").unwrap() > destroy);
+    assert!(apply.contains("for _,child in n:GetChildren() do child.Parent=old end"));
+    assert!(!apply.contains("__stud_replacing_"));
+}
+#[test]
 fn prune_respects_unknown_policy_and_dry_run_never_writes() {
     let f = Fixture::new();
     f.project();

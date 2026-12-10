@@ -902,6 +902,12 @@ fn format_sync_summary(
             result.hot_updated, result.hot_missing
         ));
     }
+    if !result.skipped.is_empty() {
+        text.push_str(&format!(
+            "\n  skipped (Studio denies scripts access): {}",
+            result.skipped.join(", ")
+        ));
+    }
     text
 }
 pub fn dispatch(cli: &Cli) -> Result<()> {

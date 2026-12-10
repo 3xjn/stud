@@ -13,6 +13,8 @@ const CPU_RATE: i32 = 15;
 const LIMIT_AFFINITY: u32 = 0x10;
 const LIMIT_PROCESS_MEMORY: u32 = 0x100;
 const HARD_CPU_CAP: u32 = 0x5;
+const UI_RESTRICTIONS: i32 = 4;
+const LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
 #[repr(C)]
 #[derive(Default)]
@@ -59,7 +61,6 @@ extern "system" {
     fn SetInformationJobObject(job: Handle, class: i32, data: *const c_void, bytes: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn ResumeThread(thread: Handle) -> u32;
-    #[cfg(test)]
     fn QueryInformationJobObject(
         job: Handle,
         class: i32,
@@ -75,6 +76,37 @@ fn check(ok: i32, operation: &str) -> Result<()> {
     }
     Ok(())
 }
+/// True when stud's own (innermost) job only ties its processes' lifetime to
+/// a launcher, like the kill-on-close job rokit's shim runs tools in, and
+/// imposes nothing else: no resource limits and no UI restrictions. Escaping
+/// such a job changes nothing but when Studio exits; any other job is left
+/// alone, since it may be a sandbox or a resource budget.
+pub(crate) fn own_job_only_kills_on_close() -> bool {
+    let mut limits = ExtendedLimits::default();
+    let mut ui: u32 = 0;
+    let ok = unsafe {
+        QueryInformationJobObject(
+            ptr::null_mut(),
+            EXTENDED_LIMITS,
+            ptr::from_mut(&mut limits).cast(),
+            mem::size_of::<ExtendedLimits>() as u32,
+            ptr::null_mut(),
+        ) != 0
+            && QueryInformationJobObject(
+                ptr::null_mut(),
+                UI_RESTRICTIONS,
+                ptr::from_mut(&mut ui).cast(),
+                mem::size_of::<u32>() as u32,
+                ptr::null_mut(),
+            ) != 0
+    };
+    ok && only_kills_on_close(limits.basic.flags, ui)
+}
+
+fn only_kills_on_close(limit_flags: u32, ui_restrictions: u32) -> bool {
+    limit_flags == LIMIT_KILL_ON_JOB_CLOSE && ui_restrictions == 0
+}
+
 pub(crate) fn available_mask() -> Result<usize> {
     let (mut proc_mask, mut sys_mask) = (0, 0);
     check(
@@ -183,6 +215,17 @@ mod tests {
         )
         .unwrap();
         info
+    }
+
+    #[test]
+    fn only_pure_kill_on_close_jobs_are_escaped() {
+        let kill = LIMIT_KILL_ON_JOB_CLOSE;
+        assert!(only_kills_on_close(kill, 0));
+        assert!(!only_kills_on_close(0, 0));
+        assert!(!only_kills_on_close(kill | LIMIT_PROCESS_MEMORY, 0));
+        assert!(!only_kills_on_close(kill | LIMIT_AFFINITY, 0));
+        // JOB_OBJECT_UILIMIT_DESKTOP
+        assert!(!only_kills_on_close(kill, 0x40));
     }
 
     #[test]

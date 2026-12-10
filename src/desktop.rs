@@ -91,7 +91,20 @@ pub(crate) struct StudioProcess {
     child: std::process::Child,
 }
 
+/// Starts a Studio that stud owns and stops itself (exec, blocking runs).
 pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<StudioProcess> {
+    launch_with(exe, args, opts, false)
+}
+
+/// `detach` starts Studio outside the caller's Windows job object where the job
+/// allows it, so a Studio from `stud open` or `stud multi` outlives a shell,
+/// CI step or agent runner that kills its job's processes on exit.
+fn launch_with(
+    exe: &Path,
+    args: &[String],
+    opts: SpawnOptions<'_>,
+    #[cfg_attr(not(windows), allow(unused_variables))] detach: bool,
+) -> Result<StudioProcess> {
     opts.limits.validate(false)?;
     let mut env = opts.env_overrides.to_vec();
     opts.limits.extend_env(&mut env);
@@ -111,7 +124,7 @@ pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Res
             }
             _ => exe,
         };
-        win32::spawn_process(exe, args, opts)
+        win32::spawn_process(exe, args, opts, detach)
     }
     #[cfg(not(windows))]
     {
@@ -163,7 +176,7 @@ impl StudioProcess {
 }
 
 pub fn spawn_studio_with(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<u32> {
-    Ok(launch(exe, args, opts)?.pid)
+    Ok(launch_with(exe, args, opts, true)?.pid)
 }
 
 pub fn run_studio_blocking(
@@ -267,13 +280,50 @@ mod win32 {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0400;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     const STARTF_USESHOWWINDOW: u32 = 1;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_CREATE_PROCESS: u32 = 0x0080;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
+    const TH32CS_SNAPPROCESS: u32 = 0x0002;
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+    const MAX_JOB_PIDS: usize = 1024;
 
     #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct JobProcessIdList {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; MAX_JOB_PIDS],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct StartupInfoW {
         cb: u32,
         lp_reserved: *mut u16,
@@ -352,6 +402,217 @@ mod win32 {
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            creation: *mut u64,
+            exit: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn QueryInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *const c_void,
+            size: usize,
+            previous: *mut c_void,
+            return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+    }
+
+    /// PIDs in the job stud itself runs in (the innermost one), or `None` when
+    /// stud is in no job or the list cannot be read.
+    fn own_job_pids() -> Option<Vec<u32>> {
+        let mut list = Box::new(JobProcessIdList {
+            assigned: 0,
+            listed: 0,
+            ids: [0; MAX_JOB_PIDS],
+        });
+        let ok = unsafe {
+            QueryInformationJobObject(
+                ptr::null_mut(),
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                (&mut *list as *mut JobProcessIdList).cast(),
+                std::mem::size_of::<JobProcessIdList>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let listed = (list.listed as usize).min(MAX_JOB_PIDS);
+        Some(list.ids[..listed].iter().map(|&id| id as u32).collect())
+    }
+
+    fn parent_pids() -> Option<std::collections::HashMap<u32, u32>> {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() || snapshot as isize == -1 {
+            return None;
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut parents = std::collections::HashMap::new();
+        let mut ok = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+        while ok != 0 {
+            parents.insert(entry.th32_process_id, entry.th32_parent_process_id);
+            ok = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+        }
+        Some(parents)
+    }
+
+    fn creation_time(process: *mut c_void) -> Option<u64> {
+        let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0).then_some(created)
+    }
+
+    /// The nearest ancestor of stud that is outside stud's own job, opened so
+    /// Studio can be created as its child. Launchers such as rokit's shim run
+    /// tools in a kill-on-close job that forbids breakaway; a Studio parented
+    /// to the shell above it inherits the shell's jobs instead and outlives
+    /// stud, as if the shell had started stud.exe directly. Only done when
+    /// that job does nothing but kill on close: a job with other limits may
+    /// be a sandbox or a budget Studio should stay in. Windows itself refuses
+    /// PROCESS_CREATE_PROCESS on an ancestor of higher integrity, and to
+    /// restricted or AppContainer callers, so this never raises Studio's
+    /// token above stud's.
+    fn ancestor_outside_own_job() -> Option<OwnedHandle> {
+        if !crate::limits::job::own_job_only_kills_on_close() {
+            return None;
+        }
+        let members = own_job_pids()?;
+        let parents = parent_pids()?;
+        let mut child = unsafe { GetCurrentProcessId() };
+        let mut child_created = creation_time(unsafe { GetCurrentProcess() })?;
+        for _ in 0..64 {
+            let pid = *parents.get(&child)?;
+            if pid == 0 {
+                return None;
+            }
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_CREATE_PROCESS | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if raw.is_null() {
+                return None;
+            }
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let created = creation_time(handle.as_raw_handle())?;
+            // A parent that exited may have had its PID reused by a newer process.
+            if created > child_created {
+                return None;
+            }
+            if !members.contains(&pid) {
+                return Some(handle);
+            }
+            child = pid;
+            child_created = created;
+        }
+        None
+    }
+
+    /// CreateProcessW, optionally as a child of `parent`. Returns the Win32
+    /// error code, 0 on success.
+    fn create_process(
+        app: &[u16],
+        cmd: &mut [u16],
+        flags: u32,
+        env: *mut c_void,
+        si: &StartupInfoW,
+        parent: Option<&OwnedHandle>,
+        pi: &mut ProcessInformation,
+    ) -> u32 {
+        let Some(parent) = parent else {
+            let ok = unsafe {
+                CreateProcessW(
+                    app.as_ptr(),
+                    cmd.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    flags,
+                    env,
+                    ptr::null(),
+                    si,
+                    pi,
+                )
+            };
+            return if ok != 0 {
+                0
+            } else {
+                unsafe { GetLastError() }
+            };
+        };
+        unsafe {
+            let mut size = 0usize;
+            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+            let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let list: *mut c_void = storage.as_mut_ptr().cast();
+            if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+                return GetLastError();
+            }
+            let raw_parent = parent.as_raw_handle();
+            let mut err = 0;
+            if UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                ptr::addr_of!(raw_parent).cast(),
+                std::mem::size_of::<*mut c_void>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == 0
+            {
+                err = GetLastError();
+            } else {
+                let mut six = StartupInfoExW {
+                    startup_info: *si,
+                    attribute_list: list,
+                };
+                six.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+                if CreateProcessW(
+                    app.as_ptr(),
+                    cmd.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    flags | EXTENDED_STARTUPINFO_PRESENT,
+                    env,
+                    ptr::null(),
+                    ptr::addr_of!(six).cast(),
+                    pi,
+                ) == 0
+                {
+                    err = GetLastError();
+                }
+            }
+            DeleteProcThreadAttributeList(list);
+            err
+        }
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -496,6 +757,7 @@ mod win32 {
         exe: &Path,
         args: &[String],
         opts: SpawnOptions<'_>,
+        detach: bool,
     ) -> Result<StudioProcess> {
         let exe_str = exe.to_string_lossy();
         let mut cmdline = quote_win32_arg(&exe_str);
@@ -512,7 +774,7 @@ mod win32 {
             environment(std::env::vars_os(), opts.env_overrides)?
         };
 
-        let mut si = StartupInfoW {
+        let si = StartupInfoW {
             cb: std::mem::size_of::<StartupInfoW>() as u32,
             lp_reserved: ptr::null_mut(),
             lp_desktop: desktop_wide
@@ -542,36 +804,49 @@ mod win32 {
             dw_process_id: 0,
             dw_thread_id: 0,
         };
-        let ok = unsafe {
-            CreateProcessW(
-                app_wide.as_ptr(),
-                cmd_wide.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-                CREATE_NEW_PROCESS_GROUP
-                    | if opts.limits.has_job() {
-                        CREATE_SUSPENDED
-                    } else {
-                        0
-                    }
-                    | if block.is_empty() {
-                        0
-                    } else {
-                        CREATE_UNICODE_ENVIRONMENT
-                    },
-                if block.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    block.as_mut_ptr().cast()
-                },
-                ptr::null(),
-                &mut si,
-                &mut pi,
-            )
+        let flags = CREATE_NEW_PROCESS_GROUP
+            | if opts.limits.has_job() {
+                CREATE_SUSPENDED
+            } else {
+                0
+            }
+            | if block.is_empty() {
+                0
+            } else {
+                CREATE_UNICODE_ENVIRONMENT
+            };
+        let env: *mut c_void = if block.is_empty() {
+            ptr::null_mut()
+        } else {
+            block.as_mut_ptr().cast()
         };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
+        let original_cmd = cmd_wide.clone();
+        let mut create = |flags: u32, parent: Option<&OwnedHandle>| {
+            // CreateProcessW may modify the command line buffer in place.
+            cmd_wide.clone_from(&original_cmd);
+            create_process(&app_wide, &mut cmd_wide, flags, env, &si, parent, &mut pi)
+        };
+        let mut err = if detach {
+            create(flags | CREATE_BREAKAWAY_FROM_JOB, None)
+        } else {
+            create(flags, None)
+        };
+        // A job that forbids breakaway (rokit's shim uses one with
+        // kill-on-close) rejects the flag with ERROR_ACCESS_DENIED. Start Studio
+        // under the nearest ancestor outside that job instead; failing that, it
+        // starts inside the job as before.
+        if detach && err == ERROR_ACCESS_DENIED {
+            if let Some(parent) = ancestor_outside_own_job() {
+                // Studio is a GUI app and ignores CREATE_NO_WINDOW. Without it a
+                // console stand-in (the integration suite's mock Studio, started
+                // from a console-less stud) never reaches main.
+                err = create(flags | CREATE_NO_WINDOW, Some(&parent));
+            }
+            if err != 0 {
+                err = create(flags, None);
+            }
+        }
+        if err != 0 {
             return Err(format!(
                 "CreateProcessW failed for {} (Win32 error {err})",
                 exe.display()
