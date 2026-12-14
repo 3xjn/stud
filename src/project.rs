@@ -9,6 +9,9 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
+    /// Only direct Lua/Luau mappings are reversible. Never derive a filename from Studio.
+    #[serde(skip)]
+    pub source_file: Option<PathBuf>,
     pub path: Vec<String>,
     pub class: String,
     pub source: Option<String>,
@@ -28,6 +31,7 @@ impl Node {
 }
 #[derive(Debug)]
 pub struct Project {
+    pub target: PathBuf,
     pub nodes: Vec<Node>,
     pub roots: Vec<Vec<String>>,
     pub directory: PathBuf,
@@ -162,7 +166,7 @@ pub fn property(name: &str, value: &Value) -> Result<String> {
     literal(value)
 }
 
-pub fn load(target: &Path) -> Result<Project> {
+pub(crate) fn selected_target(target: &Path) -> Result<PathBuf> {
     let selected = if target.is_dir() {
         let default = target.join("default.project.json");
         if default.is_file() {
@@ -197,6 +201,11 @@ pub fn load(target: &Path) -> Result<Project> {
     } else {
         target.to_path_buf()
     };
+    Ok(selected.canonicalize()?)
+}
+
+pub fn load(target: &Path) -> Result<Project> {
+    let selected = selected_target(target)?;
     let mut nodes = Vec::new();
     let mut name = None;
     let mut place_id = None;
@@ -210,6 +219,7 @@ pub fn load(target: &Path) -> Result<Project> {
             .to_string_lossy()
             .into_owned();
         nodes.push(Node {
+            source_file: None,
             path: vec!["ReplicatedStorage".into()],
             class: "ReplicatedStorage".into(),
             source: None,
@@ -281,6 +291,7 @@ pub fn load(target: &Path) -> Result<Project> {
     let mut unique = BTreeSet::new();
     for node in &mut nodes {
         if let Some(value) = node.properties.remove("Source") {
+            node.source_file = None;
             node.source = Some(value.as_str().ok_or("Source must be a string")?.into());
         }
         if node.source.is_some()
@@ -309,6 +320,7 @@ pub fn load(target: &Path) -> Result<Project> {
         .map(|n| n.path.clone())
         .collect();
     Ok(Project {
+        target: selected.canonicalize()?,
         nodes,
         roots,
         directory,
@@ -434,6 +446,7 @@ fn walk_tree(
             || object.contains_key("$attributes")
         {
             nodes.push(Node {
+                source_file: None,
                 path: path.clone(),
                 class,
                 source: None,
@@ -580,6 +593,7 @@ fn scan_inner(
             return Err(format!("multiple init scripts in {}", path.display()).into());
         }
         let mut node = Node {
+            source_file: None,
             path: instance_path.clone(),
             class: "Folder".into(),
             source: None,
@@ -594,6 +608,7 @@ fn scan_inner(
                 .1
                 .into();
             node.source = Some(fs::read_to_string(init)?);
+            node.source_file = Some(init.canonicalize()?);
         }
         let meta = path.join("init.meta.json");
         if !ignored(&meta, ignores) && meta.is_file() {
@@ -639,6 +654,7 @@ fn scan_inner(
             .ok_or("file has no name")?
             .to_string_lossy();
         let mut node = Node {
+            source_file: None,
             path: instance_path,
             class: "ModuleScript".into(),
             source: None,
@@ -650,6 +666,7 @@ fn scan_inner(
         if let Some((_, class)) = script_kind(&name) {
             node.class = class.into();
             node.source = Some(fs::read_to_string(path)?);
+            node.source_file = Some(path.canonicalize()?);
         } else if name.ends_with(".model.json") {
             model(&read_json(path)?, node.path, nodes)?;
             return Ok(());
@@ -699,6 +716,7 @@ fn model(value: &Value, path: Vec<String>, nodes: &mut Vec<Node>) -> Result<()> 
         .as_object()
         .ok_or("model.json must describe an instance object")?;
     let mut node = Node {
+        source_file: None,
         path: path.clone(),
         class: "Folder".into(),
         source: None,

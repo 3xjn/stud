@@ -1,5 +1,6 @@
 pub use crate::limits::ResourceArgs;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Parser, Debug)]
@@ -18,11 +19,61 @@ pub struct Cli {
 pub enum Command {
     /// List connected Studio windows and the active content directory.
     Ls,
+    /// Pick the working Studio for this Git worktree or directory.
+    Use {
+        /// Studio ID, unique fragment, name, file, or multi role. Omit for a picker.
+        target: Option<String>,
+        /// Forget the working Studio, even when Studio is offline.
+        #[arg(long, conflicts_with = "target")]
+        clear: bool,
+    },
     /// Check local Roblox Studio, MCP, desktop, and Open Cloud health.
     Doctor,
-    /// Sync a project file or directory into Studio's Edit DataModel.
+    /// Compare the last sync, local project, Studio Edit and the Git upstream.
+    Status {
+        target: Option<PathBuf>,
+        /// Show base, local and Studio script text for review.
+        #[arg(long)]
+        sources: bool,
+    },
+    /// Pull Studio changes into mapped Lua/Luau files without pushing.
+    Pull {
+        target: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        /// Choose Studio for this reviewed instance key (repeatable).
+        #[arg(long, value_name = "KEY")]
+        accept_studio: Vec<String>,
+    },
+    /// Poll both sides for changes and periodically fetch the Git upstream.
+    Watch {
+        target: Option<PathBuf>,
+        /// Run a detached watcher pinned to this Studio ID.
+        #[arg(long, conflicts_with_all = ["stop","info"])]
+        background: bool,
+        /// Stop this project's watcher without stopping Studio.
+        #[arg(long, conflicts_with = "info")]
+        stop: bool,
+        /// Show watcher state and its last result.
+        #[arg(long)]
+        info: bool,
+        #[arg(long, default_value = "2s", value_parser = duration)]
+        interval: Duration,
+        /// Do not fetch the tracked Git remote.
+        #[arg(long)]
+        no_fetch: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Reconcile local files and Studio Edit, refusing unresolved conflicts.
     Sync {
         target: Option<PathBuf>,
+        /// Choose local for this reviewed instance key (repeatable).
+        #[arg(long, value_name = "KEY", conflicts_with = "watch")]
+        accept_local: Vec<String>,
+        /// Choose Studio for this reviewed script key (repeatable).
+        #[arg(long, value_name = "KEY", conflicts_with = "watch")]
+        accept_studio: Vec<String>,
         #[arg(long)]
         hot: bool,
         #[arg(long)]
@@ -32,11 +83,13 @@ pub enum Command {
         /// Reapply all mapped instances and properties.
         #[arg(long)]
         force: bool,
-        /// Continuously watch project files and sync on change.
-        #[arg(long)]
+        /// Watch both sides and periodically fetch the Git upstream.
+        #[arg(long, conflicts_with_all = ["prune", "force"])]
         watch: bool,
+        #[arg(long, requires = "watch")]
+        no_fetch: bool,
         /// Polling interval for --watch (e.g. 300ms, 1s).
-        #[arg(long, default_value = "300ms", value_parser = duration)]
+        #[arg(long, default_value = "2s", value_parser = duration)]
         interval: Duration,
     },
     /// Build a local Roblox place without Studio.
@@ -58,16 +111,31 @@ pub enum Command {
         #[arg(long)]
         clean: bool,
     },
-    /// Open a place file or project in Roblox Studio (optionally on a silent background desktop).
+    /// Open a place or project. Windows background launches discard changes on idle expiry unless --persistent.
     Open {
+        /// Disposable headless Studio. Discard changes on close or idle expiry (Windows).
+        #[arg(long)]
+        temporary: bool,
+        /// Keep a background Studio open and preserve save prompts (Windows).
+        #[arg(long, conflicts_with_all = ["temporary", "idle_timeout"])]
+        persistent: bool,
+        /// Explain why another visible Studio is needed (Windows).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Idle time before discarding a temporary Studio.
+        #[arg(long, value_parser = duration)]
+        idle_timeout: Option<Duration>,
+        /// Launch another Studio even if a compatible background one exists.
+        #[arg(long)]
+        new: bool,
         #[command(flatten)]
         limits: ResourceArgs,
         /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
         target: Option<PathBuf>,
-        /// Run Studio on an isolated silent background desktop (Windows) and mute audio.
+        /// Run Studio on an isolated background desktop (Windows).
         #[arg(long)]
         silent: bool,
-        /// Launch headless and mute Studio audio.
+        /// Launch headless.
         #[arg(long)]
         headless: bool,
         /// Disable viewport rendering (implies --headless).
@@ -76,15 +144,27 @@ pub enum Command {
         /// Headless viewport dimensions, for example 1280x720.
         #[arg(long)]
         viewport: Option<String>,
-        /// Mute Studio audio once connected.
+        /// Mute Studio audio.
         #[arg(long)]
         mute: bool,
+        /// Allow audio even in silent or headless mode.
+        #[arg(long, conflicts_with = "mute")]
+        audio: bool,
         /// Wait for Studio to connect to StudioMCP and print its studio_id.
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value = "30s", value_parser = duration)]
         timeout: Duration,
     },
+    /// Close a Stud-managed Studio. Only disposable sessions discard unsaved changes.
+    Close {
+        /// Target a managed process directly, including a disconnected Studio.
+        #[arg(long, conflicts_with = "studio")]
+        pid: Option<u32>,
+    },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WatchTemporary { pid: u32, created: u64 },
     /// Execute Luau or capture a frame in a temporary headless Studio.
     #[command(visible_alias = "headless")]
     Exec(ExecArgs),
@@ -149,6 +229,11 @@ pub enum Command {
         #[arg(long, value_parser = duration)]
         timeout: Option<Duration>,
     },
+    /// Record video from an active Client playtest.
+    Video {
+        #[command(subcommand)]
+        action: VideoCommand,
+    },
     /// Mute or unmute Studio audio (idempotent).
     Mute {
         /// Desired mute state (defaults to `on`).
@@ -168,6 +253,9 @@ pub enum MultiCommand {
     Start(MultiStartArgs),
     /// Add more Client Studio(s) to the active `stud multi` session.
     Add {
+        /// Explain why additional visible Studios are needed (Windows).
+        #[arg(long)]
+        reason: Option<String>,
         #[arg(long, default_value_t = 1)]
         count: usize,
         #[arg(long, default_value = "45s", value_parser = duration)]
@@ -222,6 +310,9 @@ pub struct ExecArgs {
 
 #[derive(Args, Debug)]
 pub struct MultiStartArgs {
+    /// Explain why additional visible Studios are needed (Windows).
+    #[arg(long)]
+    pub reason: Option<String>,
     #[command(flatten)]
     pub limits: ResourceArgs,
     /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
@@ -235,10 +326,10 @@ pub struct MultiStartArgs {
     /// Startup timeout for server + all clients.
     #[arg(long, default_value = "45s", value_parser = duration)]
     pub timeout: Duration,
-    /// Run Server + Client Studios on an isolated silent background desktop (Windows) and mute audio.
+    /// Run Server + Client Studios on an isolated background desktop (Windows).
     #[arg(long)]
     pub silent: bool,
-    /// Launch headless and mute Studio audio.
+    /// Launch headless.
     #[arg(long)]
     pub headless: bool,
     /// Disable viewport rendering (implies --headless).
@@ -250,9 +341,155 @@ pub struct MultiStartArgs {
     /// Mute Studio audio on all spawned Server + Client Studios.
     #[arg(long)]
     pub mute: bool,
+    /// Audio policy (defaults to p1 when visible, none in silent or headless mode).
+    #[arg(long, value_enum, conflicts_with = "mute")]
+    pub audio: Option<MultiAudioPolicy>,
     /// Stop an existing `stud multi` session before starting a new one.
     #[arg(long)]
     pub replace: bool,
+}
+
+#[derive(ValueEnum, Serialize, Deserialize, Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MultiAudioPolicy {
+    None,
+    P1,
+    #[default]
+    All,
+}
+
+impl MultiAudioPolicy {
+    pub fn mutes_server(self) -> bool {
+        self != Self::All
+    }
+
+    pub fn mutes_client(self, index: usize) -> bool {
+        match self {
+            Self::None => true,
+            Self::P1 => index != 1,
+            Self::All => false,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::P1 => "p1",
+            Self::All => "all",
+        }
+    }
+}
+
+impl MultiStartArgs {
+    pub fn audio_policy(&self) -> MultiAudioPolicy {
+        self.audio
+            .unwrap_or(if self.mute || self.silent || self.headless || self.no_graphics {
+                MultiAudioPolicy::None
+            } else {
+                MultiAudioPolicy::P1
+            })
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn multi_audio_defaults_and_overrides() {
+        use MultiAudioPolicy::*;
+
+        for (flags, expected) in [
+            (&[][..], P1),
+            (&["--mute"][..], None),
+            (&["--silent"][..], None),
+            (&["--headless"][..], None),
+            (&["--no-graphics"][..], None),
+            (&["--audio", "none"][..], None),
+            (&["--headless", "--audio", "p1"][..], P1),
+            (&["--silent", "--no-graphics", "--audio", "all"][..], All),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["stud", "multi", "start"].into_iter().chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Command::Multi {
+                action: MultiCommand::Start(args),
+            } = cli.command
+            else {
+                panic!("expected multi start");
+            };
+            assert_eq!(args.audio_policy(), expected, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn multi_audio_roles() {
+        use MultiAudioPolicy::*;
+
+        for (policy, server, first, other) in [
+            (None, true, true, true),
+            (P1, true, false, true),
+            (All, false, false, false),
+        ] {
+            assert_eq!(policy.mutes_server(), server);
+            assert_eq!(policy.mutes_client(1), first);
+            for index in 2..=8 {
+                assert_eq!(policy.mutes_client(index), other);
+            }
+        }
+    }
+
+    #[test]
+    fn audio_flags_conflict_with_mute() {
+        let cli =
+            Cli::try_parse_from(["stud", "open", "--silent", "--headless", "--audio"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Open { audio: true, .. }
+        ));
+
+        for args in [
+            &["stud", "open", "--audio", "--mute"][..],
+            &["stud", "multi", "start", "--mute", "--audio", "all"][..],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap_err().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VideoCommand {
+    /// Start recording.
+    Start {
+        /// Override the timeout for each Studio RPC.
+        #[arg(long, value_parser = duration)]
+        timeout: Option<Duration>,
+    },
+    /// Stop recording and report the saved artifacts.
+    Stop {
+        /// Copy the video to this file or existing directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Override the timeout for each Studio RPC.
+        #[arg(long, value_parser = duration)]
+        timeout: Option<Duration>,
+    },
+    /// Record for a fixed duration and report the saved artifacts.
+    Record {
+        #[arg(short, long, default_value = "5s", value_parser = duration)]
+        duration: Duration,
+        /// Copy the video to this file or existing directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Override the timeout for each Studio RPC.
+        #[arg(long, value_parser = duration)]
+        timeout: Option<Duration>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -480,7 +717,7 @@ fn duration(text: &str) -> std::result::Result<Duration, String> {
         .map_err(|_| "expected a duration such as 15s or 500ms")?
         * scale;
     if !value.is_finite() || value <= 0.0 || value > 3600.0 {
-        return Err("timeout must be between 0 and 3600 seconds".into());
+        return Err("duration must be between 0 and 3600 seconds".into());
     }
     Ok(Duration::from_secs_f64(value))
 }

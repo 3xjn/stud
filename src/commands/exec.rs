@@ -1,5 +1,6 @@
 use super::{capture, prepare_run_code, print, read_code, studios, transition, wait_for_open};
 use crate::{
+    audio::PidAudioGuard,
     cli::{Cli, ExecArgs, Vm},
     desktop::{self, SpawnOptions},
     headless,
@@ -123,7 +124,13 @@ fn native(
         log.0.display().to_string(),
         "-quitAfterExecution".into(),
     ];
-    let status = desktop::run_studio_blocking(exe, &argv, opts, remaining(deadline)?)?;
+    let timeout = remaining(deadline)?;
+    #[cfg(windows)]
+    let (mut studio, _lifetime, _slot) = super::sessions::launch_exec(exe, &argv, opts, place)?;
+    #[cfg(not(windows))]
+    let mut studio = desktop::launch(exe, &argv, opts)?;
+    let _audio_guard = PidAudioGuard::start(studio.pid(), true, timeout);
+    let status = studio.wait_or_terminate(timeout)?;
     let raw = fs::read_to_string(&log.0).map_err(|e| {
         format!("Studio RunScript exited with {status}; cannot read output log: {e}")
     })?;
@@ -241,10 +248,20 @@ pub(super) fn run(cli: &Cli, args: &ExecArgs) -> Result<()> {
     let guard = desktop::create_hidden_desktop(&format!("stud-exec-{tag}"));
     let spec = guard.as_ref().map(desktop::DesktopGuard::desktop_spec);
     opts.desktop_spec = spec.as_deref();
-    let _studio = EphemeralStudio(desktop::launch(&exe, &[path.display().to_string()], opts)?);
+    let argv = [path.display().to_string()];
+    #[cfg(windows)]
+    let (process, _lifetime, mut slot) = super::sessions::launch_exec(&exe, &argv, opts, &path)?;
+    #[cfg(not(windows))]
+    let process = desktop::launch(&exe, &argv, opts)?;
+    let studio = EphemeralStudio(process);
+    let pid = studio.0.pid();
+    let _audio_guard =
+        PidAudioGuard::start(pid, true, deadline.saturating_duration_since(Instant::now()));
     let id = wait_for_open(&mut client, &before, &path, deadline)
         .ok_or("timed out waiting for headless Studio to open the place")?;
-    multi::set_studio_mute(&mut client, &id, true)?;
+    #[cfg(windows)]
+    slot.connected(&id)?;
+    multi::set_target_mute(&mut client, &id, Some(pid), true)?;
     if play {
         transition(&mut client, &id, true, remaining(deadline)?)?;
     }

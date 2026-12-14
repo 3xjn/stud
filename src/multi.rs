@@ -1,5 +1,6 @@
 use crate::{
-    cli::MultiStartArgs,
+    audio::{self, PidAudioGuard},
+    cli::{MultiAudioPolicy, MultiStartArgs},
     commands,
     desktop::{self, DesktopGuard},
     mcp_client::{self, Client},
@@ -27,6 +28,7 @@ pub struct MultiClient {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct MultiSession {
     #[serde(default, skip_serializing_if = "crate::limits::ResourceArgs::is_empty")]
     pub limits: crate::limits::ResourceArgs,
@@ -40,6 +42,8 @@ pub struct MultiSession {
     pub viewport: Option<String>,
     pub silent: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub audio: MultiAudioPolicy,
     pub desktop: Option<String>,
     pub server_pid: u32,
     pub server_studio_id: String,
@@ -48,6 +52,32 @@ pub struct MultiSession {
     pub server_rbxl_existed: bool,
     pub started_unix: u64,
     pub clients: Vec<MultiClient>,
+}
+
+impl Serialize for MultiSession {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MultiSession {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let mut value = Value::deserialize(deserializer)?;
+        // Before audio policies, the boolean applied to every role.
+        if let Some(fields) = value.as_object_mut() {
+            if !fields.contains_key("audio")
+                && fields.get("muted").and_then(Value::as_bool) == Some(true)
+            {
+                fields.insert("audio".into(), json!(MultiAudioPolicy::None));
+            }
+        }
+        Self::deserialize(value).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Serialize)]
@@ -119,6 +149,20 @@ pub fn role_for_studio(studio_id: &str) -> Option<(&'static str, String)> {
         }
     }
     None
+}
+
+pub(crate) fn pid_for_studio(studio_id: &str) -> Option<u32> {
+    let session = load_session()?;
+    let pid = if session.server_studio_id.eq_ignore_ascii_case(studio_id) {
+        session.server_pid
+    } else {
+        session
+            .clients
+            .iter()
+            .find(|c| c.studio_id.eq_ignore_ascii_case(studio_id))?
+            .pid
+    };
+    (pid != 0).then_some(pid)
 }
 
 fn pick_free_port() -> Result<u16> {
@@ -205,7 +249,9 @@ fn wait_for_server(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
+        thread::sleep(
+            Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
+        );
     })();
     client.timeout = prev_timeout;
     res
@@ -224,29 +270,18 @@ fn probe_client_identity(client: &mut Client, studio_id: &str) -> Option<(String
     Some((name, uid))
 }
 
-fn wait_for_clients(
+fn wait_for_client(
     client: &mut Client,
     known_ids: &BTreeSet<String>,
-    expected: usize,
-    spawned_pids: &[u32],
-    start_index: usize,
+    pid: u32,
+    index: usize,
     deadline: Instant,
-) -> Result<Vec<MultiClient>> {
+) -> Result<MultiClient> {
     let prev_timeout = client.timeout;
-    let mut ready: Vec<(String, String, i64)> = Vec::new();
-    let mut seen: BTreeSet<String> = known_ids.clone();
-
-    let res: Result<()> = (|| loop {
-        if ready.len() >= expected {
-            break Ok(());
-        }
+    let res = (|| loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            break Err(format!(
-                "timed out waiting for {expected} StartClient Studio(s); only {} connected",
-                ready.len()
-            )
-            .into());
+            return Err(format!("timed out waiting for StartClient Studio #{index}").into());
         }
         client.timeout = prev_timeout.min(Duration::from_secs(5)).min(rem);
         if let Ok(list) = commands::studios(client) {
@@ -254,42 +289,29 @@ fn wait_for_clients(
                 let Some(id) = s.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                if seen.contains(id) {
+                if known_ids.contains(id) {
                     continue;
                 }
                 client.timeout = prev_timeout
                     .min(Duration::from_secs(4))
                     .min(deadline.saturating_duration_since(Instant::now()));
                 if let Some((player_name, user_id)) = probe_client_identity(client, id) {
-                    seen.insert(id.to_owned());
-                    ready.push((id.to_owned(), player_name, user_id));
-                    if ready.len() >= expected {
-                        break;
-                    }
+                    return Ok(MultiClient {
+                        index,
+                        pid,
+                        studio_id: id.to_owned(),
+                        player_name,
+                        user_id,
+                    });
                 }
             }
         }
-        if ready.len() < expected {
-            thread::sleep(Duration::from_millis(600).min(deadline.saturating_duration_since(Instant::now())));
-        }
+        thread::sleep(
+            Duration::from_millis(600).min(deadline.saturating_duration_since(Instant::now())),
+        );
     })();
     client.timeout = prev_timeout;
-    res?;
-
-    // Sort deterministically by descending userId (-1 = Player1, -2 = Player2, ...)
-    ready.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-    let mut out = Vec::with_capacity(ready.len());
-    for (offset, (studio_id, player_name, user_id)) in ready.into_iter().enumerate() {
-        let pid = spawned_pids.get(offset).copied().unwrap_or(0);
-        out.push(MultiClient {
-            index: start_index + offset,
-            pid,
-            studio_id,
-            player_name,
-            user_id,
-        });
-    }
-    Ok(out)
+    res
 }
 
 pub fn set_studio_mute(client: &mut Client, studio_id: &str, muted: bool) -> Result<Value> {
@@ -305,6 +327,30 @@ pub fn set_studio_mute(client: &mut Client, studio_id: &str, muted: bool) -> Res
         }),
     )?;
     Ok(mcp_client::payload(&res))
+}
+
+pub(crate) fn set_target_mute(
+    client: &mut Client,
+    studio_id: &str,
+    pid: Option<u32>,
+    muted: bool,
+) -> Result<Value> {
+    if cfg!(windows) {
+        if let Some(pid) = pid {
+            return Ok(json!({"pid": pid, "updated": audio::set_pid_mute(pid, muted)?}));
+        }
+    }
+    set_studio_mute(client, studio_id, muted)
+}
+
+pub(crate) fn set_launch_audio(client: &mut Client, studio_id: &str, pid: u32, muted: bool) {
+    // Windows can inherit the last closed Studio session's mixer state, so
+    // apply the policy to audible roles too. MCP mute is Studio-wide.
+    if cfg!(windows) || muted {
+        if let Err(error) = set_target_mute(client, studio_id, Some(pid), muted) {
+            eprintln!("warning: cannot set audio for Studio {studio_id} (PID {pid}): {error}");
+        }
+    }
 }
 
 pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
@@ -394,7 +440,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
 
     let deadline = Instant::now() + args.timeout;
     let mut spawned_pids: Vec<u32> = Vec::new();
-    let should_mute = args.silent || headless || args.mute;
+    let audio = args.audio_policy();
     let opts = desktop::SpawnOptions {
         desktop_spec: desktop_spec.as_deref(),
         env_overrides: &env,
@@ -417,16 +463,25 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
         ];
         let server_pid = desktop::spawn_studio_with(&studio_exe, &srv_args, opts)?;
         spawned_pids.push(server_pid);
+        let _server_audio = PidAudioGuard::start(
+            server_pid,
+            audio.mutes_server(),
+            deadline.saturating_duration_since(Instant::now()),
+        );
 
         let server_studio_id = wait_for_server(&mut client, &existing_ids, deadline)?;
-        if should_mute {
-            let _ = set_studio_mute(&mut client, &server_studio_id, true);
-        }
+        set_launch_audio(
+            &mut client,
+            &server_studio_id,
+            server_pid,
+            audio.mutes_server(),
+        );
 
         let mut known_ids = existing_ids.clone();
         known_ids.insert(server_studio_id.clone());
 
-        let mut client_pids = Vec::with_capacity(args.clients);
+        let mut clients = Vec::with_capacity(args.clients);
+        let mut client_audio = Vec::new();
         let cli_args = vec![
             "-task".into(),
             "StartClient".into(),
@@ -439,27 +494,25 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
             "-universeId".into(),
             "0".into(),
         ];
-        for i in 0..args.clients {
-            if i > 0 {
-                thread::sleep(Duration::from_millis(1200));
-            }
+        // StudioMCP lists IDs without PIDs. Identify each client before launching
+        // the next one so the stored role and the muted process match.
+        for index in 1..=args.clients {
             let pid = desktop::spawn_studio_with(&studio_exe, &cli_args, opts)?;
             spawned_pids.push(pid);
-            client_pids.push(pid);
-        }
-
-        let clients = wait_for_clients(
-            &mut client,
-            &known_ids,
-            args.clients,
-            &client_pids,
-            1,
-            deadline,
-        )?;
-        if should_mute {
-            for c in &clients {
-                let _ = set_studio_mute(&mut client, &c.studio_id, true);
-            }
+            client_audio.push(PidAudioGuard::start(
+                pid,
+                audio.mutes_client(index),
+                deadline.saturating_duration_since(Instant::now()),
+            ));
+            let c = wait_for_client(&mut client, &known_ids, pid, index, deadline)?;
+            set_launch_audio(
+                &mut client,
+                &c.studio_id,
+                c.pid,
+                audio.mutes_client(c.index),
+            );
+            known_ids.insert(c.studio_id.clone());
+            clients.push(c);
         }
 
         let started_unix = SystemTime::now()
@@ -473,7 +526,8 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
             limits: args.limits,
             viewport: args.viewport.clone(),
             silent: args.silent,
-            muted: should_mute,
+            muted: audio == MultiAudioPolicy::None,
+            audio,
             desktop: desktop_name,
             server_pid,
             server_studio_id,
@@ -561,42 +615,38 @@ pub fn add_clients(count: usize, timeout: Duration) -> Result<MultiSession> {
         hide_window: session.no_graphics,
         limits: session.limits,
     };
-    let mut new_pids = Vec::with_capacity(count);
-    for i in 0..count {
-        if i > 0 {
-            thread::sleep(Duration::from_millis(1200));
-        }
-        match desktop::spawn_studio_with(&studio_exe, &cli_args, opts) {
-            Ok(pid) => new_pids.push(pid),
-            Err(e) => {
-                for pid in new_pids {
-                    desktop::kill_pid(pid);
-                }
-                return Err(e);
-            }
-        }
-    }
-
     let start_idx = session.clients.iter().map(|c| c.index).max().unwrap_or(0) + 1;
     let deadline = Instant::now() + timeout;
-    match wait_for_clients(&mut client, &known_ids, count, &new_pids, start_idx, deadline) {
-        Ok(added) => {
-            if session.muted {
-                for c in &added {
-                    let _ = set_studio_mute(&mut client, &c.studio_id, true);
-                }
-            }
-            session.clients.extend(added);
-            save_session(&session)?;
-            Ok(session)
+    let mut new_pids = Vec::with_capacity(count);
+    let result = (|| {
+        let mut client_audio = Vec::new();
+        for index in start_idx..start_idx + count {
+            let pid = desktop::spawn_studio_with(&studio_exe, &cli_args, opts)?;
+            new_pids.push(pid);
+            client_audio.push(PidAudioGuard::start(
+                pid,
+                session.audio.mutes_client(index),
+                deadline.saturating_duration_since(Instant::now()),
+            ));
+            let c = wait_for_client(&mut client, &known_ids, pid, index, deadline)?;
+            set_launch_audio(
+                &mut client,
+                &c.studio_id,
+                c.pid,
+                session.audio.mutes_client(c.index),
+            );
+            known_ids.insert(c.studio_id.clone());
+            session.clients.push(c);
         }
-        Err(e) => {
-            for pid in new_pids {
-                desktop::kill_pid(pid);
-            }
-            Err(e)
+        save_session(&session)?;
+        Ok(session)
+    })();
+    if result.is_err() {
+        for pid in new_pids {
+            desktop::kill_pid(pid);
         }
     }
+    result
 }
 
 pub fn stop() -> Result<StopReport> {
@@ -665,6 +715,7 @@ pub(crate) fn status_for(session: &MultiSession) -> Value {
         "silent": session.silent,
         "headless": session.headless, "no_graphics": session.no_graphics, "viewport": session.viewport,
         "muted": session.muted,
+        "audio": session.audio,
         "desktop": session.desktop,
         "server": {
             "role": "server",
@@ -676,4 +727,41 @@ pub(crate) fn status_for(session: &MultiSession) -> Value {
     });
     session.limits.report(&mut report);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_audio_preserves_legacy_mute_and_round_trips_new_policies() {
+        let mut legacy = json!({
+            "place": "test.rbxl",
+            "port": 53640,
+            "silent": true,
+            "muted": true,
+            "server_pid": 42,
+            "server_studio_id": "server",
+            "server_rbxl_path": "server.rbxl",
+            "server_rbxl_existed": false,
+            "started_unix": 1,
+            "clients": [],
+        });
+        let session: MultiSession = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(session.audio, MultiAudioPolicy::None);
+        assert!(session.muted);
+
+        legacy["muted"] = json!(false);
+        let mut session: MultiSession = serde_json::from_value(legacy).unwrap();
+        assert_eq!(session.audio, MultiAudioPolicy::All);
+        assert!(!session.muted);
+
+        session.audio = MultiAudioPolicy::P1;
+        let saved = serde_json::to_value(&session).unwrap();
+        assert_eq!(saved["audio"], "p1");
+        assert_eq!(saved["muted"], false);
+        let restored: MultiSession = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.audio, MultiAudioPolicy::P1);
+        assert!(!restored.muted);
+    }
 }

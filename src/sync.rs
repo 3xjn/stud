@@ -4,6 +4,9 @@ use crate::{
     Result,
 };
 use serde::Serialize;
+mod reconcile;
+pub use reconcile::{reconcile, Options};
+pub mod git;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,10 +53,24 @@ local function fp(n)
  local s=if n:IsA('LuaSourceContainer') then n.Source else ''
  return n.ClassName..':'..#s..':'..hash(s)
 end
+local function hasDraft(n)
+ if not n or not n:IsA('LuaSourceContainer') then return false end
+ local ok,text=pcall(function() return game:GetService('ScriptEditorService'):GetEditorSource(n) end)
+ return ok and text~=n.Source
+end
 "#;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Summary {
+    pub studio_id: String,
+    pub push: Vec<String>,
+    pub pull: Vec<String>,
+    pub conflicts: BTreeMap<String, String>,
+    pub unmapped: Vec<String>,
+    pub deleted_local: Vec<String>,
+    pub git: git::Status,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, Value>,
     pub changed: usize,
     pub added: usize,
     pub unchanged: usize,
@@ -65,17 +82,22 @@ pub struct Summary {
 }
 
 pub fn fingerprint_code(project: &Project) -> Result<String> {
+    snapshot_code(project, &BTreeMap::new())
+}
+
+fn snapshot_code(project: &Project, base: &BTreeMap<String, Node>) -> Result<String> {
     // Return compact fingerprints for all existing descendants of mapped roots,
     // and property equality flags only for properties owned by the project.
     let mut code = String::from(HELPERS);
-    code.push_str("\n-- stud:fingerprint\nlocal out={fingerprints={},properties={},paths={}}\n");
+    code.push_str("\n-- stud:fingerprint\nlocal out={fingerprints={},properties={},paths={},previous={},duplicates={},drafts={}}\n");
     code.push_str("local roots=");
     code.push_str(&project::literal(&json!(project.roots))?);
     code.push_str(r#"
 local walked=0
 local function walk(n,p)
  walked+=1;if walked%500==0 then task.wait() end
- local k=key(p);out.fingerprints[k]=fp(n);out.paths[k]=p
+ local k=key(p);if out.fingerprints[k] then out.duplicates[k]=true end;out.fingerprints[k]=fp(n);out.paths[k]=p
+ if hasDraft(n) then out.drafts[k]=true end
  for _,child in n:GetChildren() do local q=table.clone(p);table.insert(q,child.Name);walk(child,q) end
 end
 for _,p in roots do local n=find(p);if n then walk(n,p) end end
@@ -85,21 +107,17 @@ for _,p in roots do local n=find(p);if n then walk(n,p) end end
         if node.path.is_empty() {
             code.push_str("out.fingerprints['']=fp(game);out.paths['']={}\n");
         }
+        if let Some(old) = base.get(&node.key()) {
+            if (old.properties != node.properties || old.attributes != node.attributes)
+                && (!old.properties.is_empty() || !old.attributes.is_empty())
+            {
+                code.push_str(&comparison(old, "previous")?);
+            }
+        }
         if node.properties.is_empty() && node.attributes.is_empty() {
             continue;
         }
-        let path = project::literal(&json!(node.path))?;
-        code.push_str(&format!("do local n=find({path});local ok=n~=nil\n"));
-        for (name, value) in &node.properties {
-            code.push_str(&format!("if ok then local success,equal=pcall(function() return n[{}]=={} end);ok=success and equal end\n",project::quote(name),project::property(name,value)?));
-        }
-        for (name, value) in &node.attributes {
-            code.push_str(&format!("if ok then local success,equal=pcall(function() return n:GetAttribute({})=={} end);ok=success and equal end\n", project::quote(name), project::literal(value)?));
-        }
-        code.push_str(&format!(
-            "out.properties[{}]=ok end\n",
-            project::quote(&node.key())
-        ));
+        code.push_str(&comparison(node, "properties")?);
     }
     let token = project::quote(&format!(
         "__stud_fp_{}_{}",
@@ -117,6 +135,24 @@ for _,p in roots do local n=find(p);if n then walk(n,p) end end
     Ok(code)
 }
 
+fn checks(node: &Node) -> Result<String> {
+    let mut code = String::new();
+    for (name, value) in &node.properties {
+        code.push_str(&format!("if ok then local success,equal=pcall(function() return n[{}]=={} end);ok=success and equal end\n",project::quote(name),project::property(name,value)?));
+    }
+    for (name, value) in &node.attributes {
+        code.push_str(&format!("if ok then local success,equal=pcall(function() return n:GetAttribute({})=={} end);ok=success and equal end\n", project::quote(name), project::literal(value)?));
+    }
+    Ok(code)
+}
+fn comparison(node: &Node, field: &str) -> Result<String> {
+    Ok(format!(
+        "do local n=find({});local ok=n~=nil\n{}out.{field}[{}]=ok end\n",
+        project::literal(&json!(node.path))?,
+        checks(node)?,
+        project::quote(&node.key())
+    ))
+}
 fn unwrap_execution(mut value: Value) -> Value {
     // MCP versions may wrap an execute result in result/returns/output.
     for _ in 0..16 {
@@ -210,36 +246,21 @@ pub fn sync(
     dry_run: bool,
     force: bool,
 ) -> Result<Summary> {
-    let start = Instant::now();
-    let initial = client.execute(studio, "Edit", &fingerprint_code(project)?)?;
-    let snapshot = read_snapshot(client, studio, initial)?;
-    let fingerprints = snapshot.get("fingerprints").and_then(Value::as_object);
-    let props = snapshot.get("properties");
-    let mut summary = Summary {
-        dry_run,
-        ..Summary::default()
-    };
-    let mut changed = Vec::new();
-    for node in &project.nodes {
-        let key = node.key();
-        let old = fingerprints
-            .and_then(|f| f.get(&key))
-            .and_then(Value::as_str);
-        let exists = old.is_some();
-        let same = old == Some(node.fingerprint().as_str())
-            && ((node.properties.is_empty() && node.attributes.is_empty())
-                || props.and_then(|p| p.get(&key)).and_then(Value::as_bool) == Some(true));
-        if force || !same {
-            if exists {
-                summary.changed += 1;
-            } else {
-                summary.added += 1;
-            }
-            changed.push(node.clone());
-        } else {
-            summary.unchanged += 1;
-        }
-    }
+    reconcile(
+        client,
+        studio,
+        project,
+        &Options {
+            hot,
+            prune,
+            dry_run,
+            force,
+            ..Default::default()
+        },
+    )
+}
+
+fn removals(project: &Project, snapshot: &Value, prune: bool) -> Result<Vec<Vec<String>>> {
     let mut removals = Vec::new();
     if prune {
         let owned = project
@@ -251,7 +272,10 @@ pub fn sync(
         if let Some(paths) = snapshot.get("paths").and_then(Value::as_object) {
             for path in paths.values() {
                 let path: Vec<String> = serde_json::from_value(path.clone())?;
-                if owned.contains(&path) || path.len() <= 1 || project::singleton_class(&path).is_some() {
+                if owned.contains(&path)
+                    || path.len() <= 1
+                    || project::singleton_class(&path).is_some()
+                {
                     continue;
                 }
                 let parent = project
@@ -268,45 +292,8 @@ pub fn sync(
         // descendants would bypass the per-request work limit.
         unknown.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         removals = unknown;
-        summary.removed = removals.len();
     }
-    // Build everything before the first write; invalid properties or oversize
-    // operations must not leave a partially synced project.
-    let writes = batches(&changed, &removals, false)?;
-    let hot_nodes = project
-        .nodes
-        .iter()
-        .filter(|n| n.source.is_some())
-        .cloned()
-        .collect::<Vec<_>>();
-    let hot_batches = if hot {
-        batches(&hot_nodes, &[], true)?
-    } else {
-        Vec::new()
-    };
-    if !dry_run {
-        for code in writes {
-            let result = client.execute(studio, "Edit", &code)?;
-            check_execution(&result)?;
-        }
-        if hot {
-            let state = crate::commands::state(client, studio)?;
-            for vm in ["Client", "Server"] {
-                if crate::commands::available(&state, vm) {
-                    for code in &hot_batches {
-                        let result = client.execute(studio, vm, code)?;
-                        check_execution(&result)?;
-                        summary.hot_updated +=
-                            result.get("updated").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        summary.hot_missing +=
-                            result.get("missing").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    }
-                }
-            }
-        }
-    }
-    summary.elapsed_ms = start.elapsed().as_millis();
-    Ok(summary)
+    Ok(removals)
 }
 fn check_execution(result: &Value) -> Result<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -357,6 +344,15 @@ end
 "#;
 
 pub fn batches(nodes: &[Node], removals: &[Vec<String>], hot: bool) -> Result<Vec<String>> {
+    guarded_batches(nodes, removals, hot, &BTreeMap::new())
+}
+
+fn guarded_batches(
+    nodes: &[Node],
+    removals: &[Vec<String>],
+    hot: bool,
+    guards: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
     for node in nodes {
         if let Some(source) = &node.source {
             if source.len() >= 200_000 {
@@ -419,8 +415,9 @@ pub fn batches(nodes: &[Node], removals: &[Vec<String>], hot: bool) -> Result<Ve
             }
             continue;
         }
+        let guard = guards.get(&node.key()).map(String::as_str).unwrap_or("");
         let mut operation = format!(
-            "do {source_expr}local n=ensure({path},{})\n",
+            "{guard}do {source_expr}local n=ensure({path},{})\n",
             project::quote(&node.class)
         );
         if let Some(source) = &node.source {
@@ -454,8 +451,12 @@ pub fn batches(nodes: &[Node], removals: &[Vec<String>], hot: bool) -> Result<Ve
         operations.push(operation);
     }
     for path in removals {
+        let guard = guards
+            .get(&project::path_key(path))
+            .map(String::as_str)
+            .unwrap_or("");
         operations.push(format!(
-            "do local n=find({});if n then n:Destroy() end;tick() end\n",
+            "{guard}do local n=find({});if n then assert(#n:GetChildren()==0,'new children during prune');n:Destroy() end;tick() end\n",
             project::literal(&json!(path))?
         ));
     }

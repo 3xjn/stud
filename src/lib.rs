@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod cli;
 pub mod commands;
 pub mod desktop;
@@ -12,5 +13,6 @@ mod publish;
 pub mod stage;
 pub mod sync;
 pub mod upload;
+mod video;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

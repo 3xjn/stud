@@ -131,6 +131,15 @@ pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Res
 }
 
 impl StudioProcess {
+    #[cfg(windows)]
+    pub(crate) fn lifetime(&mut self) -> Result<crate::limits::job::Lifetime> {
+        crate::limits::job::Lifetime::bind(&self.handle).inspect_err(|_| self.terminate())
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub(crate) fn terminate(&mut self) {
         #[cfg(windows)]
         win32::terminate(&self.handle);
@@ -160,6 +169,16 @@ impl StudioProcess {
             }
         }
     }
+
+    pub(crate) fn wait_or_terminate(&mut self, timeout: Duration) -> Result<i32> {
+        match self.wait(timeout) {
+            Ok(Some(code)) => Ok(code),
+            result => {
+                self.terminate();
+                result?.ok_or_else(|| "Studio execution timed out".into())
+            }
+        }
+    }
 }
 
 pub fn spawn_studio_with(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Result<u32> {
@@ -172,14 +191,7 @@ pub fn run_studio_blocking(
     opts: SpawnOptions<'_>,
     timeout: Duration,
 ) -> Result<i32> {
-    let mut process = launch(exe, args, opts)?;
-    match process.wait(timeout) {
-        Ok(Some(code)) => Ok(code),
-        result => {
-            process.terminate();
-            result?.ok_or_else(|| "Studio execution timed out".into())
-        }
-    }
+    launch(exe, args, opts)?.wait_or_terminate(timeout)
 }
 
 /// Returns true if the process with `pid` is currently alive.

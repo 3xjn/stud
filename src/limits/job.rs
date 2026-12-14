@@ -98,6 +98,37 @@ fn configure<T>(job: &OwnedHandle, class: i32, value: &T, option: &str) -> Resul
     )
 }
 
+// The launcher keeps this handle until a persistent launch has succeeded.
+// Windows also closes it if the CLI is abruptly cancelled.
+pub(crate) struct Lifetime(OwnedHandle);
+
+impl Lifetime {
+    pub(crate) fn bind(process: &OwnedHandle) -> Result<Self> {
+        let raw = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut limits = ExtendedLimits::default();
+        limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        configure(&job, EXTENDED_LIMITS, &limits, "set Studio lifetime")?;
+        check(
+            unsafe { AssignProcessToJobObject(raw, process.as_raw_handle()) },
+            "bind Studio lifetime",
+        )?;
+        Ok(Self(job))
+    }
+
+    pub(crate) fn detach(self) -> Result<()> {
+        configure(
+            &self.0,
+            EXTENDED_LIMITS,
+            &ExtendedLimits::default(),
+            "detach Studio lifetime",
+        )
+    }
+}
+
 // The caller owns a suspended process and terminates it on any error here.
 pub(crate) fn apply(
     process: &OwnedHandle,

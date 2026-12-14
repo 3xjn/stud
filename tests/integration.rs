@@ -61,7 +61,8 @@ fn extracted_project_metadata_and_attributes() {
     );
     assert_eq!(f.run(&["sync"])["unchanged"], p.nodes.len());
     f.write("snapshot.json", &json!({"fingerprints":sync::desired_fingerprints(&p),"properties":{"ReplicatedStorage":false,"ReplicatedStorage.Appearance":true},"paths":{}}).to_string());
-    assert_eq!(f.run(&["sync"])["changed"], 1);
+    assert!(f.run(&["status"])["conflicts"]["ReplicatedStorage"].is_string());
+    assert_eq!(f.run(&["sync", "--accept-local", "ReplicatedStorage"])["changed"], 1);
 }
 
 #[test]
@@ -233,6 +234,8 @@ impl Fixture {
             .env("STUD_MCP_BIN", env!("CARGO_BIN_EXE_stud-mock"))
             .env("STUD_STUDIO_BIN", env!("CARGO_BIN_EXE_stud-mock"))
             .env("STUD_CONTENT_DIR", self.root.join("content"))
+            .env("STUD_STATE_DIR", self.root.join("state"))
+            .env_remove("STUD_MAX_BACKGROUND")
             .env("STUD_MULTI_SESSION_FILE", self.root.join("multi-session.json"))
             .env("STUD_MOCK_ROOT", &self.root)
             .env("STUD_MOCK_SCENARIO", scenario)
@@ -883,6 +886,43 @@ fn plain_directory_and_explicit_overrides() {
     );
 }
 #[test]
+fn working_studio_is_scoped_and_never_falls_back_when_disconnected() {
+    let f = Fixture::new();
+    f.write(".git/HEAD", "");
+    f.write("src/file", "");
+    f.write("other/.git", "gitdir: elsewhere");
+    let run = |dir: &str, args: &[&str]| {
+        let out = f
+            .command("multi")
+            .current_dir(f.root.join(dir))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(run("", &["use", "c2-"])["selected_studio_id"], "c2-studio");
+    assert_eq!(run("src", &["ls"])["selected_studio_id"], "c2-studio");
+    assert!(run("other", &["ls"])["selected_studio_id"].is_null());
+    run("", &["-s", "c1-", "logs"]);
+    run("src", &["logs"]);
+    let audit = f.audit();
+    let logs = tool(&audit, "get_console_output");
+    assert_eq!(logs[0]["params"]["arguments"]["studio_id"], "c1-studio");
+    assert_eq!(logs[1]["params"]["arguments"]["studio_id"], "c2-studio");
+    let stale = f.command("").arg("logs").output().unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stdout).contains("disconnected"));
+    f.run(&["use", "--clear"]);
+    assert!(f.run(&["ls"])["selected_studio_id"].is_null());
+    f.run(&["logs"]);
+}
+
+#[test]
 fn selection_handles_case_substring_cwd_and_ambiguity() {
     let list = vec![
         json!({"id":"ONE","name":"alpha.rbxl","file":"C:/alpha.rbxl"}),
@@ -927,7 +967,10 @@ fn sync_diffs_ground_truth_properties_force_and_manual_edits() {
         "snapshot.json",
         &json!({"fingerprints":fingerprints,"properties":props,"paths":{}}).to_string(),
     );
-    let changed = f.run(&["sync"]);
+    let status = f.run(&["status"]);
+    assert_eq!(status["pull"], json!(["ReplicatedStorage.App.main"]));
+    assert!(status["conflicts"]["Players"].is_string());
+    let changed = f.run(&["sync", "--accept-local", "Players", "--accept-local", "ReplicatedStorage.App.main"]);
     assert_eq!(changed["changed"], 2);
 }
 #[test]
@@ -940,7 +983,8 @@ fn prune_respects_unknown_policy_and_dry_run_never_writes() {
         "ReplicatedStorage.stray".into(),
         "Folder:0:2166136261".into(),
     );
-    f.write("snapshot.json",&json!({"fingerprints":fingerprints,"properties":{},"paths":{"ReplicatedStorage.stray":["ReplicatedStorage","stray"],"ReplicatedStorage.stray.deep":["ReplicatedStorage","stray","deep"]}}).to_string());
+    fingerprints.insert("ReplicatedStorage.stray.deep".into(),"Folder:0:2166136261".into());
+    f.write("snapshot.json",&json!({"fingerprints":fingerprints,"properties":{"Players":true,"StarterPlayer":true},"paths":{"ReplicatedStorage.stray":["ReplicatedStorage","stray"],"ReplicatedStorage.stray.deep":["ReplicatedStorage","stray","deep"]}}).to_string());
     assert_eq!(f.run(&["sync"])["removed"], 0);
     let before = f.audit().len();
     assert_eq!(f.run(&["sync", "--prune", "--dry-run"])["removed"], 2);
@@ -1141,6 +1185,162 @@ fn capture_decodes_mcp_and_wrapped_base64_and_camera_arguments() {
         .status
         .success());
 }
+#[test]
+fn video_start_requires_an_active_client() {
+    let f = Fixture::new();
+    let started = parsed(f.command("play").args(["video", "start"]).output().unwrap());
+    assert_eq!(started["studio_id"], "mock-studio");
+    assert_eq!(started["action"], "start");
+    assert_eq!(started["recording_id"], "mock-recording");
+    assert_eq!(started["status"], "recording");
+    assert_eq!(started["warnings"], json!([]));
+    assert_eq!(started["raw"]["status"], "recording");
+    let audit = f.audit();
+    assert_eq!(
+        tool(&audit, "video_capture")[0]["params"]["arguments"],
+        json!({"studio_id":"mock-studio","datamodel_type":"Client","is_start":true})
+    );
+
+    let edit = Fixture::new();
+    let failed = edit.command("").args(["video", "start"]).output().unwrap();
+    assert!(!failed.status.success());
+    let response: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("active Client playtest"), "{error}");
+    assert!(error.contains("stud play"), "{error}");
+    assert!(error.contains("-s client:1"), "{error}");
+    assert_eq!(tool(&edit.audit(), "get_studio_state").len(), 1);
+    assert!(tool(&edit.audit(), "video_capture").is_empty());
+}
+
+#[test]
+fn video_stop_reports_artifacts_and_copies_to_files_and_directories() {
+    let f = Fixture::new();
+    let stop = |scenario, args: &[&str]| {
+        parsed(
+            f.command(scenario)
+                .args(["video", "stop"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let report = stop("play", &[]);
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["recording_id"], "mock-recording");
+    for (field, file) in [
+        ("video", "mock-recording.mp4"),
+        ("manifest", "manifest.json"),
+        ("frame_times", "frame_times.json"),
+    ] {
+        assert_eq!(report[field], json!(f.root.join(file)));
+        assert!(Path::new(report[field].as_str().unwrap()).is_file());
+    }
+    let mock_video = b"mock video bytes";
+    assert_eq!(report["bytes"], mock_video.len() as u64);
+    assert!(report.get("output").is_none());
+
+    let nested = stop("video-nested", &["-o", "nested/clip.mp4"]);
+    assert_eq!(nested["output"], "nested/clip.mp4");
+    assert_eq!(nested["bytes"], mock_video.len() as u64);
+    assert_eq!(nested["video"], report["video"]);
+    assert_eq!(nested["raw"]["artifacts"]["video"], report["video"]);
+    assert_eq!(fs::read(f.root.join("nested/clip.mp4")).unwrap(), mock_video);
+
+    fs::create_dir(f.root.join("existing_dir")).unwrap();
+    let directory = stop("play", &["--output", "existing_dir/"]);
+    let output = Path::new(directory["output"].as_str().unwrap());
+    assert_eq!(output, Path::new("existing_dir/mock-recording.mp4"));
+    assert_eq!(fs::read(f.root.join(output)).unwrap(), mock_video);
+}
+
+#[test]
+fn video_stop_reports_partial_status_and_warnings_in_json() {
+    let f = Fixture::new();
+    let report = parsed(
+        f.command("video-partial")
+            .args(["video", "stop"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["warnings"], json!(["dropped frames"]));
+    assert_eq!(report["raw"]["droppedFrames"], 3);
+    assert_eq!(report["video"], json!(f.root.join("mock-recording.mp4")));
+}
+
+#[test]
+fn video_stop_requires_a_video_file_when_copying() {
+    for (scenario, message) in [
+        ("video-missing-path", "no video path"),
+        ("video-missing-file", "recorded video file does not exist"),
+    ] {
+        let f = Fixture::new();
+        let output = f
+            .command(scenario)
+            .args(["video", "stop", "-o", "clip.mp4"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["error"].as_str().unwrap().contains(message),
+            "{report}"
+        );
+        assert!(!f.root.join("clip.mp4").exists());
+        let report = parsed(f.command(scenario).args(["video", "stop"]).output().unwrap());
+        assert!(report.get("bytes").is_none());
+    }
+}
+
+#[test]
+fn video_record_checks_client_once_and_copies_the_recording() {
+    let f = Fixture::new();
+    let report = parsed(
+        f.command("play")
+            .args(["video", "record", "-d", "100ms", "-o", "clip.mp4", "--timeout", "2s"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["duration_ms"], 100);
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["output"], "clip.mp4");
+    let video = fs::read(f.root.join("clip.mp4")).unwrap();
+    assert_eq!(video, b"mock video bytes");
+    assert_eq!(report["bytes"], video.len() as u64);
+
+    let audit = f.audit();
+    let calls: Vec<_> = audit
+        .iter()
+        .filter(|request| request["method"] == "tools/call")
+        .map(|request| &request["params"])
+        .collect();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0]["name"], "list_roblox_studios");
+    assert_eq!(calls[1]["name"], "get_studio_state");
+    for (call, is_start) in calls[2..].iter().zip([true, false]) {
+        assert_eq!(call["name"], "video_capture");
+        assert_eq!(
+            call["arguments"],
+            json!({"studio_id":"mock-studio","datamodel_type":"Client","is_start":is_start})
+        );
+    }
+}
+
+#[test]
+fn video_record_rejects_zero_duration_before_mcp() {
+    let f = Fixture::new();
+    let output = f
+        .command("play")
+        .args(["video", "record", "-d", "0s"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("duration must be between 0 and 3600 seconds"));
+    assert!(f.audit().is_empty());
+}
+
 #[test]
 fn jpeg_dimensions_and_payload_are_supported() {
     let bytes = vec![
@@ -1381,7 +1581,8 @@ fn class_replacement_preserves_existing_children_without_prune() {
         "snapshot.json",
         &json!({"fingerprints":fingerprints,"properties":properties,"paths":{}}).to_string(),
     );
-    let result = f.run(&["sync"]);
+    assert!(f.run(&["status"])["conflicts"]["ReplicatedStorage.App"].is_string());
+    let result = f.run(&["sync", "--accept-local", "ReplicatedStorage.App"]);
     assert_eq!(result["changed"], 1);
     assert_eq!(result["added"], 0);
     let audit = f.audit();
@@ -1527,6 +1728,7 @@ fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
         port: 54789,
         silent: true,
         muted: true,
+        audio: stud::cli::MultiAudioPolicy::None,
         headless: false,
         no_graphics: false,
         viewport: None,
@@ -1559,6 +1761,36 @@ fn multi_session_role_resolution_fanout_and_stop_restores_backup() {
         serde_json::to_string_pretty(&session).unwrap(),
     )
     .unwrap();
+
+    for (role, action, id) in [
+        ("client:1", "start", "c1-studio"),
+        ("client:1", "stop", "c1-studio"),
+        ("p2", "start", "c2-studio"),
+    ] {
+        let report = parsed(
+            f.command("multi")
+                .args(["-s", role, "video", action])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(report["studio_id"], id);
+    }
+    let server = f
+        .command("multi")
+        .args(["-s", "server", "video", "start"])
+        .output()
+        .unwrap();
+    assert!(!server.status.success());
+    let response: Value = serde_json::from_slice(&server.stdout).unwrap();
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("multi-client Server"), "{error}");
+    assert!(error.contains("-s client:1"), "{error}");
+    let audit = f.audit();
+    let captures = tool(&audit, "video_capture");
+    assert_eq!(captures.len(), 3);
+    assert_eq!(captures[0]["params"]["arguments"]["studio_id"], "c1-studio");
+    assert_eq!(captures[1]["params"]["arguments"]["studio_id"], "c1-studio");
+    assert_eq!(captures[2]["params"]["arguments"]["studio_id"], "c2-studio");
 
     // Role addressing picks Server VM automatically on -s server and Client VM on -s client:2
     let srv_run = f.command("multi").args(["-s", "server", "run", "return 1"]).output().unwrap();
@@ -2259,8 +2491,17 @@ fn multi_add_inherits_headless_launch_settings() {
         "6s",
     ]);
     assert_eq!(session["muted"], true);
+    assert_eq!(session["audio"], "none");
     let added = run(&["multi", "add", "--timeout", "6s"]);
     assert_eq!(added["clients"].as_array().unwrap().len(), 2);
+    let mute = run(&["-s", "p1", "mute", "on"]);
+    assert_eq!(mute["studio_id"], "client1");
+    if cfg!(windows) {
+        assert_eq!(mute["result"]["pid"], session["clients"][0]["pid"]);
+        assert_eq!(mute["result"]["updated"], false);
+    } else {
+        assert_eq!(mute["result"]["item_id"], "ToggleAudio");
+    }
     let status = run(&["multi", "status"]);
     assert_eq!(status["headless"], true);
     assert_eq!(status["no_graphics"], true);
@@ -2268,6 +2509,7 @@ fn multi_add_inherits_headless_launch_settings() {
     let expected = json!({"cpus":1,"cpu_cap_bp":2500,"max_mem_bytes":805306368,"gpu":"auto"});
     for report in [session, added, status] {
         assert_eq!(report["limits"], expected);
+        assert_eq!(report["audio"], "none");
     }
     for role in ["server", "client1", "client2"] {
         let spawn: Value = serde_json::from_slice(&fs::read(f.root.join(role)).unwrap()).unwrap();
@@ -2344,8 +2586,191 @@ fn requested_gpu_routes_edit_exec_via_mcp_and_is_reported_by_open() {
         } else {
             assert_eq!(spawn["limits"]["cpus"], "1");
             assert_eq!(value["studio_id"], "mock-studio");
+            assert_eq!(value["muted"], true);
         }
     }
+}
+
+#[cfg(windows)]
+fn wait_for_studio_exit(pid: u32) {
+    let start = Instant::now();
+    while stud::desktop::pid_alive(pid) && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!stud::desktop::pid_alive(pid), "Studio {pid} leaked");
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_concurrent_opens_share_one_studio() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let launch = || {
+        f.command("exec-mcp")
+            .args(["open", "test-place.rbxl", "--temporary", "--timeout", "3s"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let a = launch();
+    let b = launch();
+    let a = parsed(a.wait_with_output().unwrap());
+    let b = parsed(b.wait_with_output().unwrap());
+    assert_eq!(a["pid"], b["pid"]);
+    assert_ne!(a["reused"], b["reused"]);
+    parsed(f.command("exec-mcp").args(["-s", "mock-studio", "close"]).output().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_regular_close_posts_window_message() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let report = parsed(f.command("window-close")
+        .args(["open", "test-place.rbxl", "--headless", "--persistent", "--timeout", "3s"])
+        .output().unwrap());
+    let pid = report["pid"].as_u64().unwrap() as u32;
+    let closed = parsed(f.command("window-close")
+        .args(["close", "--pid", &pid.to_string()]).output().unwrap());
+    assert_eq!(closed["discarded"], false);
+    assert!(f.root.join("close-request").exists());
+    wait_for_studio_exit(pid);
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_cancelled_launch_and_exec_do_not_orphan_studio() {
+    for args in [
+        &["open", "test-place.rbxl", "--headless"][..],
+        &["exec", "-p", "test-place.rbxl", "return 42"],
+    ] {
+        let f = Fixture::new();
+        f.write("test-place.rbxl", "fixture");
+        let mut parent = f.command("exec-timeout").args(args).spawn().unwrap();
+        let start = Instant::now();
+        let pid = loop {
+            if let Ok(bytes) = fs::read(f.root.join("spawn.json")) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    break value["pid"].as_u64().unwrap() as u32;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert!(stud::desktop::pid_alive(pid));
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        wait_for_studio_exit(pid);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn memory_pressure_refuses_new_processes_before_launch() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    for args in [
+        &["open", "test-place.rbxl", "--reason", "visual comparison"][..],
+        &["open", "test-place.rbxl", "--headless", "--persistent"],
+        &["open", "test-place.rbxl", "--silent"],
+        &["exec", "-p", "test-place.rbxl", "return 42"],
+        &["multi", "start", "--clients", "2", "--headless"],
+        &["multi", "add", "--count", "2"],
+    ] {
+        let out = f.command("exec-mcp")
+            .env("STUD_MOCK_LOW_MEMORY", "1")
+            .args(args)
+            .output().unwrap();
+        let error = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success() && error.contains("low memory"), "{args:?} {error}");
+        assert!(!f.root.join("spawn.json").exists());
+    }
+    let out = f.command("exec-mcp").args(["multi", "start", "--clients", "1"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--reason"));
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_open_reuse_budget_and_close() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let run = |args: &[&str]| f.command("exec-mcp").env("STUD_MAX_BACKGROUND", "1").args(args).output().unwrap();
+    let args = ["open", "test-place.rbxl", "--headless", "--timeout", "3s"];
+    let first = parsed(run(&args));
+    assert_eq!(first["temporary"], true);
+    assert_eq!(first["reused"], false);
+    let second = parsed(f.command("exec-mcp")
+        .env("STUD_MOCK_LOW_MEMORY", "1")
+        .args(args).output().unwrap());
+    assert_eq!(second["reused"], true);
+    assert_eq!(first["pid"], second["pid"]);
+    let ls = parsed(run(&["ls"]));
+    assert_eq!(ls["managed"][0]["owner"], "stud-temporary");
+    assert!(ls["managed"][0]["ram_bytes"].as_u64().unwrap() > 0);
+    for flags in [
+        &["open", "test-place.rbxl", "--temporary", "--new"][..],
+        &["open", "test-place.rbxl", "--headless", "--persistent"],
+        &["exec", "-p", "test-place.rbxl", "return 42"],
+    ] {
+        let out = run(flags);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("limit (1)"));
+    }
+    assert!(!run(&["-s", "existing", "close"]).status.success());
+    parsed(run(&["use", "mock-studio"]));
+    let closed = parsed(f.command("exec-mcp")
+        .env("STUD_MOCK_LOW_MEMORY", "1")
+        .arg("close").output().unwrap());
+    assert_eq!(closed["closed"], true);
+    wait_for_studio_exit(first["pid"].as_u64().unwrap() as u32);
+    let ls = parsed(run(&["ls"]));
+    assert!(ls["selected_studio_id"].is_null());
+    assert_eq!(ls["managed"], json!([]));
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_open_expires_and_protects_active_commands() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let report = parsed(f.command("exec-mcp").args(["open", "test-place.rbxl", "--headless", "--idle-timeout", "1s"]).output().unwrap());
+    let pid = report["pid"].as_u64().unwrap() as u32;
+    let mut follow = f.command("exec-mcp").args(["-s", "mock-studio", "logs", "--follow"]).stdout(Stdio::null()).spawn().unwrap();
+    thread::sleep(Duration::from_millis(2200));
+    let active = follow.try_wait().unwrap().is_none() && stud::desktop::pid_alive(pid);
+    let _ = follow.kill();
+    follow.wait().unwrap();
+    assert!(active);
+    wait_for_studio_exit(pid);
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_open_timeout_terminates_only_new_background_child() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let out = f.command("").args(["open", "test-place.rbxl", "--headless", "--timeout", "750ms"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("terminated background"));
+    let spawn: Value = serde_json::from_slice(&fs::read(f.root.join("spawn.json")).unwrap()).unwrap();
+    wait_for_studio_exit(spawn["pid"].as_u64().unwrap() as u32);
+}
+
+#[test]
+fn open_audio_overrides_headless_mute() {
+    let f = Fixture::new();
+    f.write("test-place.rbxl", "fixture");
+    let report = parsed(
+        f.command("limits-open")
+            .args(["open", "test-place.rbxl", "--headless", "--audio"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["studio_id"], "mock-studio");
+    assert_eq!(report["muted"], false);
+    let audit = fs::read_to_string(f.root.join("audit.jsonl")).unwrap();
+    assert!(!audit.contains("ToggleAudio"));
 }
 
 #[test]

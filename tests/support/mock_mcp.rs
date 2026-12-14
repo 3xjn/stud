@@ -17,6 +17,31 @@ fn main() {
         std::process::exit(1);
     }
 }
+#[cfg(windows)]
+fn wait_for_close(root: &std::path::Path) -> stud::Result<()> {
+    use std::ptr::null_mut;
+    use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
+    // A real, isolated desktop window. Only exit on a posted close request.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0, w!("STATIC"), w!("Studio lifecycle fixture"), WS_VISIBLE | WS_OVERLAPPEDWINDOW,
+            -10000, -10000, 10, 10, null_mut(), null_mut(), null_mut(), null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let start = std::time::Instant::now();
+        let mut msg = MSG::default();
+        while start.elapsed() < Duration::from_secs(10) {
+            if PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE) != 0 {
+                fs::write(root.join("close-request"), "")?;
+                DestroyWindow(hwnd);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Err("no WM_CLOSE received".into())
+}
+
 fn serve() -> stud::Result<()> {
     if env::var_os("STUD_MOCK_ROOT").is_none() {
         return Err("stud-mock is only for the integration suite (STUD_MOCK_ROOT required)".into());
@@ -41,6 +66,10 @@ fn serve() -> stud::Result<()> {
         let spawn = json!({"pid": std::process::id(), "args": argv, "limits": limits,
             "graphics":env::var("STUD_HEADLESS_NO_GRAPHICS")?, "size":env::var("STUD_HEADLESS_SIZE")?});
         fs::write(root.join("spawn.json"), spawn.to_string())?;
+        #[cfg(windows)]
+        if scenario == "window-close" {
+            return wait_for_close(&root);
+        }
         if scenario == "limits-open" {
             return Ok(());
         }
@@ -86,7 +115,7 @@ fn serve() -> stud::Result<()> {
         )?;
         return Ok(());
     }
-    let mut playing = scenario == "play";
+    let mut playing = scenario == "play" || scenario.starts_with("video-");
     let mut initialized = false;
     let mut notified = false;
     let mut chunked: Option<(String, String)> = None;
@@ -133,7 +162,7 @@ fn serve() -> stud::Result<()> {
                 }
                 match name {
                     "list_roblox_studios"
-                        if matches!(scenario.as_str(), "exec-mcp" | "limits-open") =>
+                        if matches!(scenario.as_str(), "exec-mcp" | "limits-open" | "window-close") =>
                     {
                         let mut studios = vec![
                             json!({"id":"existing","name":"existing place","file":"test-place.rbxl"}),
@@ -170,11 +199,56 @@ fn serve() -> stud::Result<()> {
                     "list_roblox_studios" => text(
                         json!({"studios":[{"id":"mock-studio","name":"test-place","mode":if playing{"Play"}else{"Edit"},"file":"test-place.rbxl"}]}),
                     ),
+                    "get_studio_state" if scenario == "multi" => {
+                        let vm = match args["studio_id"].as_str().unwrap() {
+                            "srv-studio" => "Server",
+                            "c1-studio" | "c2-studio" => "Client",
+                            id => panic!("unexpected Studio {id}"),
+                        };
+                        text(json!(format!("- Available DataModels: {vm}")))
+                    }
                     "get_studio_state" => text(json!(if playing {
                         "- Current Studio Mode: Play\n- Available DataModels: Edit, Client, Server"
                     } else {
                         "- Current Studio Mode: Edit\n- Available DataModels: Edit"
                     })),
+                    "video_capture" => {
+                        assert!(playing || (scenario == "multi"
+                            && matches!(args["studio_id"].as_str(), Some("c1-studio" | "c2-studio"))));
+                        assert_eq!(args["datamodel_type"], "Client");
+                        if args["is_start"].as_bool().unwrap() {
+                            text(json!({"recording_id":"mock-recording","status":"recording"}))
+                        } else {
+                            let video = root.join("mock-recording.mp4");
+                            let manifest = root.join("manifest.json");
+                            let frame_times = root.join("frame_times.json");
+                            if scenario != "video-missing-file" {
+                                fs::write(&video, b"mock video bytes")?;
+                            }
+                            fs::write(&manifest, "{}")?;
+                            fs::write(&frame_times, "[]")?;
+                            match scenario.as_str() {
+                                "video-nested" => json!({"structuredContent": {
+                                    "recording_id":"mock-recording","status":"completed",
+                                    "artifacts":{"video":video,"manifest":manifest,"frame_times":frame_times},
+                                }}),
+                                "video-partial" => text(json!({
+                                    "recordingId":"mock-recording","status":"partial",
+                                    "videoPath":video,"manifestPath":manifest,"frameTimesPath":frame_times,
+                                    "captureWarnings":[{"message":"dropped frames","count":3}],
+                                    "droppedFrames":3,
+                                })),
+                                "video-missing-path" => text(json!({
+                                    "recording_id":"mock-recording","status":"partial",
+                                    "manifest":manifest,"frame_times":frame_times,
+                                })),
+                                _ => text(json!({
+                                    "recording_id":"mock-recording","status":"completed",
+                                    "video":video,"manifest":manifest,"frame_times":frame_times,
+                                })),
+                            }
+                        }
+                    }
                     "start_stop_play" => {
                         if scenario != "transition-timeout" {
                             playing = args["is_start"].as_bool().unwrap();
@@ -183,6 +257,10 @@ fn serve() -> stud::Result<()> {
                     }
                     "execute_luau" => {
                         let code = args["code"].as_str().unwrap();
+                        if root.join("disconnect.once").is_file() {
+                            fs::remove_file(root.join("disconnect.once"))?;
+                            return Ok(());
+                        }
                         assert!(["Edit", "Client", "Server"]
                             .contains(&args["datamodel_type"].as_str().unwrap()));
                         if code.contains("-- stud:fingerprint-cleanup") {
@@ -219,6 +297,13 @@ fn serve() -> stud::Result<()> {
                                 }
                                 response
                             }
+                        } else if let Some((_, range)) = code.split_once("-- stud:read-source ") {
+                            let mut numbers = range.split_whitespace().take(2).map(|v|v.parse::<usize>().unwrap());
+                            let start = numbers.next().unwrap();
+                            let end = numbers.next().unwrap();
+                            let bytes = fs::read(root.join("live.source"))?;
+                            let hex = bytes[start..end].iter().map(|b|format!("{b:02x}")).collect::<String>();
+                            text(json!({"hex":hex}))
                         } else if code.contains("-- stud:fingerprint") {
                             let snapshot = fs::read_to_string(root.join("snapshot.json"))
                                 .ok()
@@ -246,6 +331,9 @@ fn serve() -> stud::Result<()> {
                                 text(snapshot)
                             }
                         } else if code.contains("-- stud:apply") || code.contains("-- stud:hot") {
+                            if root.join("fail-apply").exists() {
+                                return Err("injected failure before apply".into());
+                            }
                             assert!(code.len() <= stud::sync::MAX_CODE);
                             let count = code.matches("do local n=ensure(").count()
                                 + code.matches("\nhot(").count()
