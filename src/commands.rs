@@ -960,11 +960,11 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
     if let Command::WatchTemporary { pid, created } = cli.command {
         return sessions::watch(pid, created);
     }
-    if let Command::Close { pid } = cli.command {
+    if let Command::Close { pid, force } = cli.command {
         #[cfg(windows)]
-        return sessions::close(cli, pid);
+        return sessions::close(cli, pid, force);
         #[cfg(not(windows))]
-        return Err(format!("managed close requires Windows ({pid:?})").into());
+        return Err(format!("managed close requires Windows ({pid:?}, force={force})").into());
     }
     if let Command::Use { target, clear } = &cli.command {
         return working::set(cli, target.as_deref(), *clear);

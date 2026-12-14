@@ -156,11 +156,14 @@ pub enum Command {
         #[arg(long, default_value = "30s", value_parser = duration)]
         timeout: Duration,
     },
-    /// Close a Stud-managed Studio. Only disposable sessions discard unsaved changes.
+    /// Close a Stud-managed Studio. Temporary sessions discard changes by default.
     Close {
         /// Target a managed process directly, including a disconnected Studio.
         #[arg(long, conflicts_with = "studio")]
         pid: Option<u32>,
+        /// Terminate without saving. Requires --pid or an exact -s Studio ID.
+        #[arg(long)]
+        force: bool,
     },
     #[cfg(windows)]
     #[command(hide = true)]

@@ -207,7 +207,7 @@ Pass `-s <id|name|file|role>` (or `--studio`) to target a specific window:
 | `stud publish [target]` | Build and publish a project or prebuilt place via Open Cloud |
 | `stud upload <file\|dir>` | Upload images, audio, or 3D models via Open Cloud Assets API (`--ledger`, `--luau`, `--update`, `--dry-run`) |
 | `stud stage <dir> --ns <name>` | Stage local assets as `rbxasset://<name>/...` |
-| `stud close [--pid <pid>]` | Close a managed solo Studio on Windows. Temporary sessions discard changes. |
+| `stud close [--pid <pid>] [--force]` | Close a managed solo Studio on Windows. Temporary sessions discard changes. To terminate without saving even at a save prompt, use `stud close --pid <pid> --force` or `stud -s <exact-id> close --force`. |
 | `stud open [target]` | Open a place or project in Studio (`--silent`, `--headless`, `--no-graphics`, `--viewport`, `--audio` or `--mute`, `--wait`) |
 | `stud exec [code\|file\|-]` | Run once in a temporary headless Studio or capture a frame with `--snap` |
 | `stud multi <start\|add\|status\|stop>` | Manage local 1-Server + N-Client multiplayer test sessions |

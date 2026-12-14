@@ -2639,6 +2639,34 @@ fn managed_regular_close_posts_window_message() {
 
 #[cfg(windows)]
 #[test]
+fn managed_force_close_requires_explicit_target_and_skips_save_prompt() {
+    for by_pid in [true, false] {
+        let f = Fixture::new();
+        f.write("test-place.rbxl", "fixture");
+        let report = parsed(f.command("window-close")
+            .args(["open", "test-place.rbxl", "--headless", "--persistent", "--timeout", "3s"])
+            .output().unwrap());
+        let pid = report["pid"].as_u64().unwrap() as u32;
+        for args in [&["close", "--force"][..], &["-s", "mock", "close", "--force"]] {
+            assert!(!f.command("window-close").args(args).output().unwrap().status.success());
+            assert!(stud::desktop::pid_alive(pid));
+        }
+        let mut cmd = f.command("window-close");
+        if by_pid {
+            cmd.args(["close", "--force", "--pid", &pid.to_string()]);
+        } else {
+            cmd.args(["-s", report["studio_id"].as_str().unwrap(), "close", "--force"]);
+        }
+        let closed = parsed(cmd.output().unwrap());
+        assert_eq!(closed["discarded"], true);
+        assert_eq!(closed["pid"], pid);
+        assert!(!f.root.join("close-request").exists());
+        wait_for_studio_exit(pid);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn managed_cancelled_launch_and_exec_do_not_orphan_studio() {
     for args in [
         &["open", "test-place.rbxl", "--headless"][..],

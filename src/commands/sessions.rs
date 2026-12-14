@@ -359,18 +359,22 @@ pub(super) fn annotate(mut list: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>)>
     Ok((list, managed))
 }
 
-pub(super) fn close(cli: &Cli, pid: Option<u32>) -> Result<()> {
+pub(super) fn close(cli: &Cli, pid: Option<u32>, force: bool) -> Result<()> {
     let _lock = serialize()?;
-    let id = if pid.is_none() {
+    let id = if pid.is_some() {
+        None
+    } else if force {
+        // A save dialog can disconnect MCP. Match the recorded ID directly.
+        Some(cli.studio.clone().filter(|s| !s.trim().is_empty())
+            .ok_or("close --force requires --pid or an exact -s Studio ID")?)
+    } else {
         let list = studios(&mut Client::connect()?)?;
         Some(field(&working::resolve(&list, cli.studio.as_deref())?, "id").to_owned())
-    } else {
-        None
     };
     let r = records()?.into_iter().find(|r| {
         !r.exec && pid.map_or_else(|| r.id() == id.as_deref(), |p| p == r.pid)
     }).ok_or("no matching Studio managed by stud open. Close unmanaged windows manually or use stud multi stop for your multi session")?;
-    let discard = r.idle_ms.is_some();
+    let discard = force || r.idle_ms.is_some();
     let busy = r.busy()?;
     busy.try_lock()
         .map_err(|_| "Studio has an active command. Wait for it to finish")?;
@@ -380,7 +384,7 @@ pub(super) fn close(cli: &Cli, pid: Option<u32>) -> Result<()> {
     } else {
         process::request_close(r.pid, r.report["desktop"].as_str())?;
         if !p.exited(3000) {
-            return Err("close requested but Studio is still running. Check for a save prompt. No changes were discarded".into());
+            return Err(format!("close requested but Studio is still running. Check for a save prompt. To discard unsaved changes, run stud close --pid {} --force", r.pid).into());
         }
     }
     r.remove();
