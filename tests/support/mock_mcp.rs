@@ -49,7 +49,34 @@ fn serve() -> stud::Result<()> {
     let root = std::path::PathBuf::from(env::var_os("STUD_MOCK_ROOT").unwrap());
     let scenario = env::var("STUD_MOCK_SCENARIO").unwrap_or_default();
     let argv: Vec<_> = env::args().skip(1).collect();
-    if !argv.is_empty() {
+    let mcp_mode = argv.is_empty() || argv == ["--stdio"];
+    if !mcp_mode {
+        if scenario.starts_with("native-") {
+            assert!(
+                env::var_os("STUD_HEADLESS").is_none(),
+                "native --headless must not set STUD_HEADLESS"
+            );
+            assert!(
+                env::var_os("QT_QPA_PLATFORM_PLUGIN_PATH").is_none(),
+                "native --headless must not set QT_QPA_PLATFORM_PLUGIN_PATH"
+            );
+            assert_eq!(argv.last().map(String::as_str), Some("--headless"));
+            if scenario == "native-early-exit" {
+                eprintln!("Error: no user is signed in");
+                std::process::exit(2);
+            }
+            let spawn = json!({"pid": std::process::id(), "args": argv, "backend": "native"});
+            fs::write(root.join("spawn.json"), spawn.to_string())?;
+            let signal = root.join("close-place-called");
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                if signal.exists() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Ok(());
+        }
         assert_eq!(env::var("STUD_HEADLESS")?, "1");
         #[cfg(windows)]
         assert!(
@@ -151,6 +178,23 @@ fn serve() -> stud::Result<()> {
                 notified = true;
                 continue;
             }
+            "tools/list" => {
+                assert!(initialized && notified, "handshake order");
+                let close_props = if scenario == "native-no-discard" {
+                    json!({"studio_id":{"type":"string"}})
+                } else {
+                    json!({"studio_id":{"type":"string"},"discard_changes":{"type":"boolean"}})
+                };
+                json!({"tools":[
+                    {"name":"list_roblox_studios","description":"list","inputSchema":{"type":"object","properties":{}}},
+                    {"name":"list_place","description":"list places","inputSchema":{"type":"object","properties":{"source":{"type":"string"}}}},
+                    {"name":"open_place","description":"open place","inputSchema":{"type":"object","properties":{"studio_id":{"type":"string"},"file_path":{"type":"string"},"place_id":{"type":"integer"}}}},
+                    {"name":"close_place","description":"close place","inputSchema":{"type":"object","properties":close_props,"required":["studio_id"]}},
+                    {"name":"save_place","description":"save place","inputSchema":{"type":"object","properties":{"studio_id":{"type":"string"},"notes":{"type":"string"}}}},
+                    {"name":"screen_capture","description":"capture","inputSchema":{"type":"object","properties":{"studio_id":{"type":"string"}}}},
+                    {"name":"video_capture","description":"video","inputSchema":{"type":"object","properties":{"studio_id":{"type":"string"},"is_start":{"type":"boolean"}}}}
+                ]})
+            }
             "tools/call" => {
                 assert!(initialized && notified, "handshake order");
                 let name = request["params"]["name"].as_str().unwrap();
@@ -162,17 +206,43 @@ fn serve() -> stud::Result<()> {
                 }
                 match name {
                     "list_roblox_studios"
-                        if matches!(scenario.as_str(), "exec-mcp" | "limits-open" | "window-close") =>
+                        if matches!(
+                            scenario.as_str(),
+                            "exec-mcp"
+                                | "limits-open"
+                                | "window-close"
+                                | "native-open-close"
+                                | "native-place-id"
+                                | "native-exec"
+                                | "native-no-discard"
+                                | "native-early-exit"
+                        ) =>
                     {
                         let mut studios = vec![
                             json!({"id":"existing","name":"existing place","file":"test-place.rbxl"}),
                         ];
                         if root.join("spawn.json").exists() {
-                            studios.extend([
-                                json!({"id":"splash","name":null,"mode":"Edit"}),
-                                json!({"id":"unrelated","name":"other","file":"other.rbxl","mode":"Edit"}),
-                                json!({"id":"mock-studio","name":"target","mode":"Edit","file":"TEST-PLACE.RBXL"})
-                            ]);
+                            if scenario == "native-place-id" {
+                                studios.push(json!({"id":"mock-studio","name":"cloud","mode":"Edit","headless":true,"placeId":987654}));
+                            } else if scenario.starts_with("native-") {
+                                let spawn: Value =
+                                    serde_json::from_str(&fs::read_to_string(root.join("spawn.json"))?)?;
+                                let file = spawn["args"]
+                                    .as_array()
+                                    .and_then(|a| a.get(1))
+                                    .and_then(Value::as_str)
+                                    .and_then(|p| std::path::Path::new(p).file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("test-place.rbxl")
+                                    .to_owned();
+                                studios.push(json!({"id":"mock-studio","name":"target","mode":"Edit","headless":true,"file":file}));
+                            } else {
+                                studios.extend([
+                                    json!({"id":"splash","name":null,"mode":"Edit"}),
+                                    json!({"id":"unrelated","name":"other","file":"other.rbxl","mode":"Edit"}),
+                                    json!({"id":"mock-studio","name":"target","mode":"Edit","file":"TEST-PLACE.RBXL"})
+                                ]);
+                            }
                         }
                         text(json!({"studios":studios}))
                     }
@@ -371,6 +441,10 @@ fn serve() -> stud::Result<()> {
                     "save_place" => text(
                         json!({"status":if scenario=="save-busy"{"Busy"}else{"Saved"},"message":"mock save","notesSaved":scenario!="notes-failed","notesError":"mock note failure"}),
                     ),
+                    "close_place" => {
+                        fs::write(root.join("close-place-called"), args.to_string())?;
+                        text(json!({"closed": true}))
+                    }
                     "user_mouse_input" => text(json!({
                         "ok": true,
                         "tool": "user_mouse_input",

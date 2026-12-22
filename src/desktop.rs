@@ -80,7 +80,35 @@ pub struct SpawnOptions<'a> {
     pub desktop_spec: Option<&'a str>,
     pub env_overrides: &'a [(String, String)],
     pub hide_window: bool,
+    pub log_path: Option<&'a Path>,
     pub limits: crate::limits::ResourceArgs,
+}
+
+/// Reads the trailing portion of a Studio stdout/stderr log for error diagnostics.
+pub fn log_tail(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return String::new();
+    }
+    let start = len.saturating_sub(2048);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(crate) struct StudioProcess {
@@ -115,12 +143,28 @@ pub(crate) fn launch(exe: &Path, args: &[String], opts: SpawnOptions<'_>) -> Res
     }
     #[cfg(not(windows))]
     {
+        let (stdout, stderr) = if let Some(path) = opts.log_path {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)?;
+            (
+                std::process::Stdio::from(file.try_clone()?),
+                std::process::Stdio::from(file),
+            )
+        } else {
+            (std::process::Stdio::null(), std::process::Stdio::null())
+        };
         let child = std::process::Command::new(exe)
             .args(args)
             .envs(opts.env_overrides.iter().map(|(k, v)| (k, v)))
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
         Ok(StudioProcess {
@@ -138,6 +182,10 @@ impl StudioProcess {
 
     pub(crate) fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub(crate) fn try_exited(&mut self) -> Option<i32> {
+        self.wait(Duration::ZERO).ok().flatten()
     }
 
     pub(crate) fn terminate(&mut self) {
@@ -279,11 +327,19 @@ mod win32 {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0400;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     const STARTF_USESHOWWINDOW: u32 = 1;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
 
     #[repr(C)]
     struct StartupInfoW {
@@ -362,6 +418,23 @@ mod win32 {
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
         fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetLastError() -> u32;
     }
@@ -477,6 +550,26 @@ mod win32 {
         );
     }
 
+    #[test]
+    fn log_path_captures_child_stderr_without_leaking_handles() {
+        let log = std::env::temp_dir().join(format!("stud-log-test-{}.log", std::process::id()));
+        let mut p = spawn_process(
+            Path::new("C:\\Windows\\System32\\cmd.exe"),
+            &["/C".into(), "echo stud-stderr-probe 1>&2".into()],
+            SpawnOptions {
+                log_path: Some(&log),
+                hide_window: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let code = p.wait_or_terminate(Duration::from_secs(5)).unwrap();
+        let tail = super::log_tail(&log);
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(code, 0);
+        assert!(tail.contains("stud-stderr-probe"), "got {tail:?}");
+    }
+
     pub(super) fn wait(handle: &OwnedHandle, timeout: Duration) -> Result<Option<i32>> {
         unsafe {
             match WaitForSingleObject(
@@ -524,29 +617,105 @@ mod win32 {
             environment(std::env::vars_os(), opts.env_overrides)?
         };
 
-        let mut si = StartupInfoW {
-            cb: std::mem::size_of::<StartupInfoW>() as u32,
-            lp_reserved: ptr::null_mut(),
-            lp_desktop: desktop_wide
-                .as_mut()
-                .map_or(ptr::null_mut(), |v| v.as_mut_ptr()),
-            lp_title: ptr::null_mut(),
-            dw_x: 0,
-            dw_y: 0,
-            dw_x_size: 0,
-            dw_y_size: 0,
-            dw_x_count_chars: 0,
-            dw_y_count_chars: 0,
-            dw_fill_attribute: 0,
-            // Detached headless processes must not keep a caller's redirected pipes open.
-            dw_flags: (if block.is_empty() { 0 } else { STARTF_USESTDHANDLES })
-                | (if opts.hide_window { STARTF_USESHOWWINDOW } else { 0 }),
-            w_show_window: 0,
-            cb_reserved2: 0,
-            lp_reserved2: ptr::null_mut(),
-            h_std_input: ptr::null_mut(),
-            h_std_output: ptr::null_mut(),
-            h_std_error: ptr::null_mut(),
+        let log_file = if let Some(path) = opts.log_path {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)?;
+            unsafe {
+                // HANDLE_FLAG_INHERIT = 1
+                if SetHandleInformation(file.as_raw_handle(), 1, 1) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            Some(file)
+        } else {
+            None
+        };
+        let log_handle = log_file
+            .as_ref()
+            .map_or(ptr::null_mut(), |f| f.as_raw_handle());
+        let inherit_handles = i32::from(log_file.is_some());
+
+        struct AttrList(Vec<u8>);
+        impl Drop for AttrList {
+            fn drop(&mut self) {
+                unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+            }
+        }
+        // Restrict inheritance to ONLY the log file so caller stdout/stderr pipes never leak into Studio.
+        let handle_list = [log_handle];
+        let mut attr_list = None;
+        if log_file.is_some() {
+            let mut size = 0usize;
+            unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+            let mut buf = vec![0u8; size];
+            if unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut size) }
+                == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let list = AttrList(buf);
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    list.0.as_ptr().cast_mut().cast(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handle_list.as_ptr().cast(),
+                    std::mem::size_of_val(&handle_list),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            attr_list = Some(list);
+        }
+
+        let mut si = StartupInfoExW {
+            startup_info: StartupInfoW {
+                cb: if attr_list.is_some() {
+                    std::mem::size_of::<StartupInfoExW>() as u32
+                } else {
+                    std::mem::size_of::<StartupInfoW>() as u32
+                },
+                lp_reserved: ptr::null_mut(),
+                lp_desktop: desktop_wide
+                    .as_mut()
+                    .map_or(ptr::null_mut(), |v| v.as_mut_ptr()),
+                lp_title: ptr::null_mut(),
+                dw_x: 0,
+                dw_y: 0,
+                dw_x_size: 0,
+                dw_y_size: 0,
+                dw_x_count_chars: 0,
+                dw_y_count_chars: 0,
+                dw_fill_attribute: 0,
+                // Detached headless processes must not keep a caller's redirected pipes open.
+                dw_flags: (if block.is_empty() && log_file.is_none() {
+                    0
+                } else {
+                    STARTF_USESTDHANDLES
+                }) | (if opts.hide_window {
+                    STARTF_USESHOWWINDOW
+                } else {
+                    0
+                }),
+                w_show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: ptr::null_mut(),
+                h_std_input: ptr::null_mut(),
+                h_std_output: log_handle,
+                h_std_error: log_handle,
+            },
+            lp_attribute_list: attr_list
+                .as_ref()
+                .map_or(ptr::null_mut(), |l| l.0.as_ptr().cast_mut().cast()),
         };
         let mut pi = ProcessInformation {
             h_process: ptr::null_mut(),
@@ -560,8 +729,13 @@ mod win32 {
                 cmd_wide.as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
-                0,
+                inherit_handles,
                 CREATE_NEW_PROCESS_GROUP
+                    | if attr_list.is_some() {
+                        EXTENDED_STARTUPINFO_PRESENT
+                    } else {
+                        0
+                    }
                     | if opts.limits.has_job() {
                         CREATE_SUSPENDED
                     } else {
@@ -578,10 +752,12 @@ mod win32 {
                     block.as_mut_ptr().cast()
                 },
                 ptr::null(),
-                &mut si,
+                &mut si.startup_info,
                 &mut pi,
             )
         };
+        drop(attr_list);
+        drop(log_file);
         if ok == 0 {
             let err = unsafe { GetLastError() };
             return Err(format!(

@@ -47,9 +47,31 @@ struct Record {
     exec: bool,
     key: Value,
     idle_ms: Option<u64>,
+    #[serde(default)]
+    headless_backend: Option<crate::headless::Backend>,
+    #[serde(default)]
+    log_path: Option<PathBuf>,
+    #[serde(default)]
+    temp_place: Option<PathBuf>,
+    #[serde(default)]
+    place_id: Option<u64>,
     report: Value,
 }
 impl Record {
+    fn is_native(&self) -> bool {
+        self.headless_backend == Some(crate::headless::Backend::Native)
+    }
+    fn cleanup_files(&self) {
+        if let Some(log) = &self.log_path {
+            let _ = fs::remove_file(log);
+        }
+        if let Some(place) = &self.temp_place {
+            let _ = fs::remove_file(place);
+            let mut lock = place.as_os_str().to_owned();
+            lock.push(".lock");
+            let _ = fs::remove_file(PathBuf::from(lock));
+        }
+    }
     fn path(&self) -> Result<PathBuf> {
         Ok(dir()?.join(format!("{}-{}.json", self.pid, self.created)))
     }
@@ -111,7 +133,10 @@ fn records() -> Result<Vec<Record>> {
         match Process::open(r.pid, false) {
             Ok(proc) if proc.created == r.created && !proc.exited(0) => out.push(r),
             Err(e) if e.raw_os_error() != Some(87) => return Err(e.into()),
-            _ => r.remove(),
+            _ => {
+                r.cleanup_files();
+                r.remove();
+            }
         }
     }
     Ok(out)
@@ -159,6 +184,10 @@ pub(super) fn launch_exec(
         exec: true,
         key: Value::Null,
         idle_ms: None,
+        headless_backend: None,
+        log_path: None,
+        temp_place: None,
+        place_id: None,
         report: json!({"place": place}),
     };
     r.save()?;
@@ -180,7 +209,8 @@ pub(super) struct Launch {
 }
 impl Launch {
     pub fn prepare(
-        target: &Path,
+        target: Option<&Path>,
+        place_id: Option<u64>,
         background: bool,
         temporary: bool,
         idle: Option<Duration>,
@@ -189,24 +219,29 @@ impl Launch {
     ) -> Result<Self> {
         let idle_ms =
             temporary.then(|| idle.unwrap_or(Duration::from_secs(1800)).as_millis().max(1) as u64);
-        let path = target.canonicalize()?;
-        let meta = path.metadata()?;
-        let modified = meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .to_string();
-        let source =
-            if background && (meta.is_dir() || crate::place::Format::from_path(target).is_none()) {
-                use sha2::{Digest, Sha256};
-                let project = crate::project::load(target)?;
-                let signature = super::project_signature(&project);
-                json!(format!("{:x}", Sha256::digest(signature)))
-            } else {
-                json!([meta.len(), modified])
-            };
-        let key = json!([path, source, options, idle_ms]);
+        let key = if let Some(id) = place_id {
+            json!(["placeId", id, options, idle_ms])
+        } else {
+            let target = target.unwrap_or(Path::new("."));
+            let path = target.canonicalize()?;
+            let meta = path.metadata()?;
+            let modified = meta
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_string();
+            let source =
+                if background && (meta.is_dir() || crate::place::Format::from_path(target).is_none()) {
+                    use sha2::{Digest, Sha256};
+                    let project = crate::project::load(target)?;
+                    let signature = super::project_signature(&project);
+                    json!(format!("{:x}", Sha256::digest(signature)))
+                } else {
+                    json!([meta.len(), modified])
+                };
+            json!([path, source, options, idle_ms])
+        };
         Ok(Self {
             _lock: serialize()?,
             record: Record {
@@ -217,11 +252,25 @@ impl Launch {
                 exec: false,
                 key,
                 idle_ms,
+                headless_backend: None,
+                log_path: None,
+                temp_place: None,
+                place_id,
                 report: Value::Null,
             },
             reuse: background && !new,
             _pin: None,
         })
+    }
+    pub fn set_meta(
+        &mut self,
+        headless_backend: Option<crate::headless::Backend>,
+        log_path: Option<PathBuf>,
+        temp_place: Option<PathBuf>,
+    ) {
+        self.record.headless_backend = headless_backend;
+        self.record.log_path = log_path;
+        self.record.temp_place = temp_place;
     }
     pub fn reuse(&self, cli: &Cli) -> Result<bool> {
         let list = records()?;
@@ -326,11 +375,17 @@ pub(super) fn annotate(mut list: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>)>
         } else {
             "stud-open"
         };
-        let info = json!({
+        let mut info = json!({
             "owner":owner, "pid":r.pid, "studio_id":r.id(), "ram_bytes":proc.ram(),
             "age_seconds":now().saturating_sub(r.start), "background":r.background,
             "place":r.report["place"], "idle_timeout_ms":r.idle_ms,
         });
+        if let Some(backend) = r.headless_backend {
+            info["headless_backend"] = json!(backend);
+        }
+        if let Some(log) = &r.log_path {
+            info["log_path"] = json!(log);
+        }
         if let Some(s) = list
             .iter_mut()
             .find(|s| r.id() == s["id"].as_str() && r.id().is_some())
@@ -379,21 +434,53 @@ pub(super) fn close(cli: &Cli, pid: Option<u32>, force: bool) -> Result<()> {
     busy.try_lock()
         .map_err(|_| "Studio has an active command. Wait for it to finish")?;
     let p = r.process(discard)?;
-    if discard {
+    let mut method = "window";
+    if discard && (!r.is_native() || force) {
         p.discard()?;
+        method = "terminate";
+    } else if r.is_native() {
+        let sid = r.id().ok_or_else(|| {
+            format!(
+                "native headless Studio (pid {}) has no recorded studio_id; run stud close --pid {} --force to terminate (discards unsaved changes)",
+                r.pid, r.pid
+            )
+        })?;
+        let mut client = Client::connect()?;
+        let (_, discard_applied) = client.close_place(sid, discard).map_err(|e| {
+            format!(
+                "close_place failed for Studio {sid} (pid {}): {e}. To terminate and discard unsaved changes, run stud close --pid {} --force",
+                r.pid, r.pid
+            )
+        })?;
+        if discard && !discard_applied && r.temp_place.is_none() {
+            return Err(format!(
+                "close_place does not expose a discard parameter and no temp copy exists for pid {}; use --force to terminate",
+                r.pid
+            )
+            .into());
+        }
+        method = "close_place";
+        if !p.exited(10_000) {
+            return Err(format!(
+                "close_place sent but Studio (pid {}) is still running. To terminate and discard unsaved changes, run stud close --pid {} --force",
+                r.pid, r.pid
+            )
+            .into());
+        }
     } else {
         process::request_close(r.pid, r.report["desktop"].as_str())?;
         if !p.exited(3000) {
             return Err(format!("close requested but Studio is still running. Check for a save prompt. To discard unsaved changes, run stud close --pid {} --force", r.pid).into());
         }
     }
+    r.cleanup_files();
     r.remove();
     if r.id().is_some() && working::read()?.as_deref() == r.id() {
         working::clear()?;
     }
     print(
         cli,
-        &json!({"pid":r.pid,"studio_id":r.id(),"closed":true,"discarded":discard}),
+        &json!({"pid":r.pid,"studio_id":r.id(),"closed":true,"discarded":discard,"method":method}),
         &format!("closed Studio (pid {})", r.pid),
     );
     Ok(())
@@ -413,11 +500,21 @@ pub(super) fn watch(pid: u32, created: u64) -> Result<()> {
             continue;
         }
         if busy.metadata()?.modified()?.elapsed().unwrap_or_default() >= ttl {
-            proc.discard()?;
+            if r.is_native() {
+                if let Some(id) = r.id() {
+                    let _ = Client::connect().and_then(|mut c| c.close_place(id, true));
+                }
+                if !proc.exited(5000) {
+                    proc.discard()?;
+                }
+            } else {
+                proc.discard()?;
+            }
             break;
         }
         busy.unlock()?;
     }
+    r.cleanup_files();
     r.remove();
     Ok(())
 }

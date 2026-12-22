@@ -102,7 +102,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          PRERELEASE=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" dist/*.zip dist/SKILL.md dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "stud ${GITHUB_REF_NAME}" \
+            "${PRERELEASE[@]}" \
             --generate-notes

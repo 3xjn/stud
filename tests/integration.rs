@@ -2862,3 +2862,166 @@ fn real_resource_requests_require_windows() {
         assert!(String::from_utf8_lossy(&out.stdout).contains("supported on Windows only"));
     }
 }
+
+#[test]
+fn doctor_probe_reports_version_backend_and_lifecycle_schemas() {
+    let f = Fixture::new();
+    let report = parsed(
+        f.command("")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+            .args(["doctor", "--probe"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["headless"], "native-headless");
+    assert_eq!(report["headless_backend"], "native");
+    assert_eq!(report["studio_version"], "0.752.400.7521754");
+    assert!(report["probe"]["lifecycle_schemas"]["close_place"]["inputSchema"]["properties"]
+        .get("discard_changes")
+        .is_some());
+    assert!(report["probe"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == "open_place"));
+
+    let legacy = parsed(
+        f.command("")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.751.0.7511598")
+            .args(["doctor", "--probe"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(legacy["headless_backend"], "qpa");
+}
+
+#[cfg(windows)]
+#[test]
+fn native_headless_open_close_uses_temp_copy_and_close_place() {
+    let f = Fixture::new();
+    let place = f.write("game.rbxl", "original-place-bytes");
+    let opened = parsed(
+        f.command("native-open-close")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+            .args(["open"])
+            .arg(&place)
+            .args(["--headless", "--temporary"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(opened["headless_backend"], "native");
+    assert_eq!(opened["studio_id"], "mock-studio");
+    let spawn: Value = serde_json::from_str(&fs::read_to_string(f.root.join("spawn.json")).unwrap()).unwrap();
+    let args = spawn["args"].as_array().unwrap();
+    assert_eq!(args[0], "-localPlaceFile");
+    assert_eq!(args[2], "--headless");
+    let opened_file = PathBuf::from(args[1].as_str().unwrap());
+    assert_ne!(opened_file, place.canonicalize().unwrap());
+    assert!(opened_file.is_file());
+
+    let closed = parsed(
+        f.command("native-open-close")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+            .args(["-s", "mock-studio", "close"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["method"], "close_place");
+    assert_eq!(closed["discarded"], true);
+    let close_args: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("close-place-called")).unwrap())
+            .unwrap();
+    assert_eq!(close_args["studio_id"], "mock-studio");
+    assert_eq!(close_args["discard_changes"], true);
+    assert!(!opened_file.exists());
+    assert_eq!(fs::read_to_string(&place).unwrap(), "original-place-bytes");
+
+    let _ = fs::remove_file(f.root.join("close-place-called"));
+    let _ = fs::remove_file(f.root.join("spawn.json"));
+    let tc = parsed(
+        f.command("native-place-id")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+            .args(["open", "--place-id", "987654", "--headless"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(tc["place_id"], 987654);
+    assert_eq!(tc["temporary"], false);
+    let spawn: Value = serde_json::from_str(&fs::read_to_string(f.root.join("spawn.json")).unwrap()).unwrap();
+    assert_eq!(spawn["args"], json!(["-placeId", "987654", "--headless"]));
+    let closed_tc = parsed(
+        f.command("native-place-id")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+            .args(["-s", "mock-studio", "close"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(closed_tc["method"], "close_place");
+    assert_eq!(closed_tc["discarded"], false);
+    let close_args: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("close-place-called")).unwrap())
+            .unwrap();
+    assert_eq!(close_args["discard_changes"], false);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_headless_early_exit_surfaces_log_tail_and_viewport_guards() {
+    let f = Fixture::new();
+    let place = f.write("game.rbxl", "bytes");
+    let err = f
+        .command("native-early-exit")
+        .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+        .args(["open"])
+        .arg(&place)
+        .args(["--headless", "--timeout", "10s"])
+        .output()
+        .unwrap();
+    assert!(!err.status.success());
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&err.stdout),
+        String::from_utf8_lossy(&err.stderr)
+    );
+    assert!(msg.contains("exited early with code 2"), "{msg}");
+    assert!(msg.contains("no user is signed in"), "{msg}");
+
+    let vp_err = f
+        .command("native-open-close")
+        .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+        .args(["open"])
+        .arg(&place)
+        .args(["--headless", "--headless-backend", "native", "--viewport", "800x600"])
+        .output()
+        .unwrap();
+    assert!(!vp_err.status.success());
+    assert!(String::from_utf8_lossy(&vp_err.stdout).contains("1920x1080"));
+}
+
+#[cfg(windows)]
+#[test]
+fn native_headless_exec_uses_copy_and_closes_cleanly() {
+    let f = Fixture::new();
+    let place = f.write("game.rbxl", "user-original");
+    let out = parsed(
+        f.command("native-exec")
+            .env("STUD_MOCK_STUDIO_VERSION", "0.752.400.7521754")
+            .args(["exec", "return 42", "--place"])
+            .arg(&place)
+            .args(["--play", "--timeout", "10s"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["headless_backend"], "native");
+    let spawn: Value = serde_json::from_str(&fs::read_to_string(f.root.join("spawn.json")).unwrap()).unwrap();
+    let opened = PathBuf::from(spawn["args"][1].as_str().unwrap());
+    assert_ne!(opened, place.canonicalize().unwrap());
+    assert!(!opened.exists());
+    let close_args: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("close-place-called")).unwrap())
+            .unwrap();
+    assert_eq!(close_args["discard_changes"], true);
+    assert_eq!(fs::read_to_string(&place).unwrap(), "user-original");
+}

@@ -83,6 +83,22 @@ stud stop
 
 Use `stud video start` and `stud video stop -o clip.mp4` to control the recording manually. Video capture requires an active Client playtest. In a multi-client session, target a client with `stud -s client:1 video record`.
 
+### Profile a running client
+
+Keep the workload repeatable across both passes and close any other Script Profiler recording first.
+
+```sh
+stud -s client:1 profile --seconds 10 --target-fps 240 --top 20 --save before.json
+stud -s client:1 profile --seconds 10 --target-fps 240 --compare before.json --save after.json --json
+```
+
+For solo Play, substitute the Studio ID from `stud ls`. Each pass lasts 1–300 seconds (default 10), so allow about twice that long.
+
+1. The first pass collects client `RenderStepped` intervals and machine CPU load. FPS is frame count divided by summed intervals. The report shows median, nearest-rank p95/p99, maximum and frames strictly over budget (default 60 FPS), overall and by one-second bucket. Stalls belong to the second in which they start.
+2. The second pass uses ScriptProfilerService at 1 kHz. The top functions (default 20) are ranked by sampled self time. Total time includes callees and counts recursive stacks once. Times are in milliseconds. These samples cannot identify which function caused an individual slow frame in the first pass.
+
+Comparison reports current minus baseline at the same target FPS. Lower frame times and fewer over-budget frames indicate improvement. A warning flags a change of at least 10 percentage points in total CPU or 5 points for an executable among the five busiest visible processes. This is approximate because processes can drop out of the list. CPU percentages use total machine capacity. The process list excludes the client when Stud knows its PID. Saved JSON includes process names and script paths.
+
 ### Headless Studio and one-shot scripts
 
 On Windows, `stud open --headless` starts Studio on a background desktop and uses the embedded Qt platform driver to keep its viewport rendering offscreen. Use the returned Studio ID with `stud -s <id> snap -o preview.png` to capture that viewport. For scripts or multiplayer tests that need no frames, `--no-graphics` implies headless mode and disables viewport rendering. `--viewport WxH` sets the headless viewport size hint (default `1280x720`, range `64x64` through `7680x4320`). Studio can supply its own window geometry, so check the returned screenshot dimensions when the exact frame size matters. Clients launched by `multi add` inherit the session's settings.
@@ -217,6 +233,7 @@ Pass `-s <id|name|file|role>` (or `--studio`) to target a specific window:
 | `stud input <click\|move\|scroll\|drag\|key\|type\|batch>` | Send mouse, keyboard, or gamepad inputs to a live Client playtest |
 | `stud logs [-n 30] [--errors] [-f]` | Tail or follow (`--follow`) Studio output logs |
 | `stud snap -o <file>` | Capture the Studio viewport as PNG or JPEG (`--pos`, `--look`, `--timeout`) |
+| `stud profile` | Measure client frame times and Luau CPU, save or compare runs |
 | `stud video start [--timeout <dur>]` | Start recording an active Client playtest |
 | `stud video stop [-o <path>] [--timeout <dur>]` | Stop recording and report artifacts and warnings. Optionally copy the MP4 to a file or existing directory |
 | `stud video record [-d <dur>] [-o <path>] [--timeout <dur>]` | Record a Client playtest for a fixed duration (default `5s`) |

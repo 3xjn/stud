@@ -613,30 +613,86 @@ fn format_multi_session(session: &multi::MultiSession) -> String {
     }
     lines.join("\n")
 }
-fn run_doctor(cli: &Cli) -> Result<()> {
+fn run_doctor(cli: &Cli, probe: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let mcp = mcp_client::discover();
     let studio = mcp_client::studio_bin();
+    let studio_version = studio.as_deref().ok().and_then(headless::studio_version);
+    let backend = headless::resolve_backend(
+        studio.as_deref().ok(),
+        headless::BackendChoice::Auto,
+        false,
+    )
+    .ok();
+    let capability = headless::capability_status_for(studio.as_deref().ok());
     let content = mcp_client::content_dir();
     let server_rbxl = mcp_client::server_rbxl_path();
     let desktop_name = desktop::current_desktop_name();
     let open_cloud_key = publish::api_key_status(&cwd);
     let multi_status = multi::status_value();
 
+    let mut probe_info = Value::Null;
     let (connected_count, mcp_status) = if mcp.is_ok() {
-        match Client::connect().and_then(|mut c| studios(&mut c)) {
-            Ok(list) => (Some(list.len()), "connected".to_owned()),
+        match Client::connect().and_then(|mut c| {
+            let list = studios(&mut c)?;
+            let extra = if probe {
+                let tools = c.list_tools()?;
+                let names: Vec<_> = tools
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect();
+                let wanted = [
+                    "list_roblox_studios",
+                    "list_place",
+                    "open_place",
+                    "close_place",
+                    "save_place",
+                    "screen_capture",
+                    "video_capture",
+                ];
+                let mut schemas = serde_json::Map::new();
+                for t in &tools {
+                    if let Some(name) = t["name"].as_str() {
+                        if wanted.contains(&name) {
+                            schemas.insert(
+                                name.to_owned(),
+                                json!({
+                                    "description": t["description"],
+                                    "inputSchema": t["inputSchema"],
+                                }),
+                            );
+                        }
+                    }
+                }
+                Some(json!({
+                    "tools": names,
+                    "lifecycle_schemas": schemas,
+                    "raw_studios": list,
+                }))
+            } else {
+                None
+            };
+            Ok((list, extra))
+        }) {
+            Ok((list, extra)) => {
+                if let Some(info) = extra {
+                    probe_info = info;
+                }
+                (Some(list.len()), "connected".to_owned())
+            }
             Err(e) => (None, format!("error: {e}")),
         }
     } else {
         (None, "StudioMCP binary not found".to_owned())
     };
 
-    let report = json!({
+    let mut report = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "headless": headless::capability_status(),
+        "headless": capability,
+        "headless_backend": backend,
+        "studio_version": studio_version,
         "desktop": desktop_name,
         "studio_mcp": mcp.as_ref().ok().map(|p| p.display().to_string()),
         "studio_mcp_status": mcp_status,
@@ -647,6 +703,9 @@ fn run_doctor(cli: &Cli) -> Result<()> {
         "open_cloud_key": open_cloud_key,
         "multi_session": multi_status,
     });
+    if !probe_info.is_null() {
+        report["probe"] = probe_info.clone();
+    }
 
     let mut lines = vec![
         format!(
@@ -655,7 +714,11 @@ fn run_doctor(cli: &Cli) -> Result<()> {
             std::env::consts::OS,
             std::env::consts::ARCH
         ),
-        format!("Headless:       {}", headless::capability_status()),
+        format!(
+            "Headless:       {} (default backend: {})",
+            capability,
+            backend.map_or("unknown", headless::Backend::as_str)
+        ),
         format!(
             "StudioMCP:      {}",
             mcp.as_ref()
@@ -663,11 +726,15 @@ fn run_doctor(cli: &Cli) -> Result<()> {
                 .unwrap_or_else(|e| format!("MISSING ({e})"))
         ),
         format!(
-            "RobloxStudio:   {}",
+            "RobloxStudio:   {}{}",
             studio
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|e| format!("MISSING ({e})"))
+                .unwrap_or_else(|e| format!("MISSING ({e})")),
+            studio_version
+                .as_deref()
+                .map(|v| format!(" (v{v})"))
+                .unwrap_or_default()
         ),
         format!(
             "ContentFolder:  {}",
@@ -704,6 +771,23 @@ fn run_doctor(cli: &Cli) -> Result<()> {
     } else {
         lines.push("MultiSession:   none".into());
     }
+    if !probe_info.is_null() {
+        let count = probe_info["tools"].as_array().map_or(0, Vec::len);
+        lines.push(format!("ProbeTools:     {count}"));
+        if let Some(schemas) = probe_info["lifecycle_schemas"].as_object() {
+            for (name, body) in schemas {
+                let props = body["inputSchema"]["properties"]
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default();
+                lines.push(format!("  {name}({props})"));
+            }
+        }
+        lines.push(format!(
+            "ProbeStudios:   {}",
+            probe_info["raw_studios"]
+        ));
+    }
     print(cli, &report, &lines.join("\n"));
     Ok(())
 }
@@ -711,11 +795,15 @@ fn wait_for_open(
     client: &mut Client,
     before: &BTreeSet<String>,
     path: &Path,
+    place_id: Option<u64>,
     deadline: Instant,
-) -> Option<String> {
+    mut exited: impl FnMut() -> Option<i32>,
+    log_path: Option<&Path>,
+) -> Result<String> {
     let previous = client.timeout;
     let expected = path.file_name().and_then(|s| s.to_str());
     let mut found = None;
+    let mut exit_code = None;
     while Instant::now() < deadline {
         client.timeout = previous
             .min(Duration::from_secs(5))
@@ -724,19 +812,27 @@ fn wait_for_open(
             found = list.iter().find_map(|s| {
                 let id = s["id"].as_str()?;
                 s["name"].as_str()?;
-                let file_matches = expected
-                    .zip(s["file"].as_str())
-                    .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b));
+                let target_matches = if let Some(expected_id) = place_id {
+                    s["placeId"].as_u64() == Some(expected_id)
+                } else {
+                    expected
+                        .zip(s["file"].as_str())
+                        .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+                };
                 (!id.is_empty()
                     && !before.contains(id)
                     && s["mode"]
                         .as_str()
                         .is_none_or(|mode| !mode.is_empty() && mode != "Unavailable")
-                    && file_matches)
+                    && target_matches)
                     .then(|| id.to_owned())
             });
         }
         if found.is_some() {
+            break;
+        }
+        if let Some(code) = exited() {
+            exit_code = Some(code);
             break;
         }
         thread::sleep(
@@ -744,9 +840,22 @@ fn wait_for_open(
         );
     }
     client.timeout = previous;
-    found
+    if let Some(id) = found {
+        return Ok(id);
+    }
+    let tail = log_path.map(desktop::log_tail).unwrap_or_default();
+    let suffix = if tail.is_empty() {
+        String::new()
+    } else {
+        format!("\nstudio log:\n{tail}")
+    };
+    if let Some(code) = exit_code {
+        return Err(format!("headless Studio exited early with code {code}{suffix}").into());
+    }
+    Err(format!("timed out waiting for Studio to connect to StudioMCP{suffix}").into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_open(
     cli: &Cli,
     temporary: bool,
@@ -754,8 +863,10 @@ fn run_open(
     new: bool,
     limits: crate::limits::ResourceArgs,
     target: Option<&Path>,
+    place_id: Option<u64>,
     silent: bool,
     effective_headless: bool,
+    headless_backend: headless::BackendChoice,
     no_graphics: bool,
     viewport: Option<&str>,
     mute_state: Option<bool>,
@@ -763,13 +874,29 @@ fn run_open(
     timeout: Duration,
 ) -> Result<()> {
     limits.validate(no_graphics)?;
+    if place_id.is_some() && temporary {
+        return Err("--place-id opens a Team Create place where close_place saves to Roblox; omit --temporary".into());
+    }
+    if place_id == Some(0) {
+        return Err("--place-id must be positive".into());
+    }
     #[cfg(not(windows))]
     if temporary || idle_timeout.is_some() || new {
         return Err("managed launches require Windows".into());
     }
     let studio_exe = mcp_client::studio_bin()?;
     let dims = viewport.map(headless::parse_viewport).transpose()?;
-    let env = if effective_headless {
+    let backend = if effective_headless {
+        Some(headless::resolve_backend(
+            Some(&studio_exe),
+            headless_backend,
+            dims.is_some(),
+        )?)
+    } else {
+        None
+    };
+    let is_native = backend == Some(headless::Backend::Native);
+    let env = if effective_headless && !is_native {
         headless::env_overrides(&studio_exe, no_graphics, dims)?
     } else {
         Vec::new()
@@ -777,29 +904,63 @@ fn run_open(
     let target = target.unwrap_or(Path::new("."));
     #[cfg(windows)]
     let mut launch = sessions::Launch::prepare(
-        target, silent || effective_headless, temporary, idle_timeout, new,
-        json!([silent, effective_headless, no_graphics, viewport, mute_state, limits.summary()]),
+        if place_id.is_some() { None } else { Some(target) },
+        place_id,
+        silent || effective_headless,
+        temporary,
+        idle_timeout,
+        new,
+        json!([silent, effective_headless, backend.map(headless::Backend::as_str), no_graphics, viewport, mute_state, limits.summary()]),
     )?;
     #[cfg(windows)]
     if launch.reuse(cli)? {
         return Ok(());
     }
-    let place_path: PathBuf = if Format::from_path(target).is_some() && !target.is_dir() {
-        target.canonicalize().unwrap_or_else(|_| target.to_path_buf())
+    let ts_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let own_pid = std::process::id();
+    let mut temp_place: Option<PathBuf> = None;
+    let place_path: PathBuf = if let Some(id) = place_id {
+        PathBuf::from(format!("placeId:{id}"))
+    } else if Format::from_path(target).is_some() && !target.is_dir() {
+        let canonical = headless::clean_path(&target.canonicalize().map_err(|e| {
+            format!("place file does not exist or cannot be resolved: {} ({e})", target.display())
+        })?);
+        if is_native && temporary {
+            // Work on a disposable copy so `close_place` can never overwrite the user's file.
+            let stem = canonical
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("place");
+            let ext = canonical
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("rbxl");
+            let copy = std::env::temp_dir().join(format!("stud-open-{stem}-{own_pid}-{ts_ns}.{ext}"));
+            fs::copy(&canonical, &copy)?;
+            temp_place = Some(copy.clone());
+            copy
+        } else {
+            canonical
+        }
     } else {
         let stem = target
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty() && *s != ".")
             .unwrap_or("place");
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let pid = std::process::id();
-        let out = std::env::temp_dir().join(format!("stud-open-{stem}-{pid}-{ts}.rbxl"));
+        let out = std::env::temp_dir().join(format!("stud-open-{stem}-{own_pid}-{ts_ns}.rbxl"));
         place::build(target, &out)?;
+        if temporary {
+            temp_place = Some(out.clone());
+        }
         out
     };
+    let log_path = is_native.then(|| {
+        std::env::temp_dir().join(format!("stud-headless-{own_pid}-{ts_ns}.log"))
+    });
 
     let should_mute = mute_state == Some(true);
     let should_wait = wait || silent || effective_headless || should_mute
@@ -821,73 +982,112 @@ fn run_open(
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() % 100_000);
-    let guard = if silent || effective_headless {
+    let guard = if !is_native && (silent || effective_headless) {
         desktop::create_hidden_desktop(&format!("stud-open-{ts}"))
     } else {
         None
     };
     let desktop_spec = guard.as_ref().map(desktop::DesktopGuard::desktop_spec);
     let desktop_name = guard.as_ref().map(|g| g.name.clone()).or_else(|| {
-        if silent || effective_headless {
+        if !is_native && (silent || effective_headless) {
             desktop::current_desktop_name()
         } else {
             None
         }
     });
 
-    let args = vec![place_path.to_string_lossy().into_owned()];
+    let args = if is_native {
+        headless::native_args(place_id.is_none().then_some(place_path.as_path()), place_id)?
+    } else if let Some(id) = place_id {
+        vec!["-placeId".into(), id.to_string()]
+    } else {
+        vec![headless::clean_path(&place_path).to_string_lossy().into_owned()]
+    };
+    let cleanup_temp = || {
+        if let Some(p) = &temp_place {
+            let _ = fs::remove_file(p);
+            let mut lock = p.as_os_str().to_owned();
+            lock.push(".lock");
+            let _ = fs::remove_file(PathBuf::from(lock));
+        }
+        if let Some(l) = &log_path {
+            let _ = fs::remove_file(l);
+        }
+    };
     let mut process = desktop::launch(
         &studio_exe,
         &args,
         desktop::SpawnOptions {
             desktop_spec: desktop_spec.as_deref(),
             env_overrides: &env,
-            hide_window: no_graphics,
+            hide_window: !is_native && no_graphics,
+            log_path: log_path.as_deref(),
             limits,
         },
-    )?;
+    )
+    .inspect_err(|_| cleanup_temp())?;
 
     let pid = process.pid();
     #[cfg(windows)]
     let pending = (silent || effective_headless).then(|| process.lifetime()).transpose()?;
     #[cfg(windows)]
+    launch.set_meta(backend, log_path.clone(), temp_place.clone());
+    #[cfg(windows)]
     if let Err(e) = launch.track(pid, desktop_name.clone(), &place_path) {
-        if silent || effective_headless { process.terminate(); }
+        if silent || effective_headless {
+            process.terminate();
+        }
+        cleanup_temp();
         return Err(e);
     }
     let _audio_guard = mute_state.map(|muted| PidAudioGuard::start(pid, muted, timeout));
     let mut studio_id: Option<String> = None;
     if let Some(c) = mcp.as_mut() {
         let deadline = Instant::now() + timeout;
-        studio_id = wait_for_open(c, &before, &place_path, deadline);
-        if let Some(sid) = &studio_id {
-            if let Some(muted) = mute_state {
-                multi::set_launch_audio(c, sid, pid, muted);
+        match wait_for_open(
+            c,
+            &before,
+            &place_path,
+            place_id,
+            deadline,
+            || process.try_exited(),
+            log_path.as_deref(),
+        ) {
+            Ok(sid) => {
+                if let Some(muted) = mute_state {
+                    multi::set_launch_audio(c, &sid, pid, muted);
+                }
+                studio_id = Some(sid);
             }
-        } else if wait || effective_headless || silent {
-            if silent || effective_headless {
-                process.terminate();
-                return Err(format!("terminated background Studio (pid {pid}) after connection timeout").into());
+            Err(e) if wait || effective_headless || silent => {
+                if silent || effective_headless {
+                    process.terminate();
+                    cleanup_temp();
+                    return Err(format!("terminated background Studio (pid {pid}): {e}").into());
+                }
+                return Err(format!(
+                    "opened Studio (pid {pid}) but it did not connect to StudioMCP: {e}"
+                )
+                .into());
             }
-            return Err(format!(
-                "opened Studio (pid {pid}) but it did not connect to StudioMCP within {:.1}s",
-                timeout.as_secs_f64()
-            )
-            .into());
+            Err(_) => {}
         }
     }
     drop(guard);
 
     let modes = mode_summary(effective_headless, no_graphics, viewport);
+    let backend_note = backend
+        .map(|b| format!(", backend={}", b.as_str()))
+        .unwrap_or_default();
     let mut text = match &studio_id {
         Some(sid) => format!(
-            "opened {} -> {sid} (pid {pid}{modes}{}{})",
+            "opened {} -> {sid} (pid {pid}{modes}{backend_note}{}{})",
             place_path.display(),
             if silent { ", silent" } else { "" },
             if should_mute { ", muted" } else { "" }
         ),
         None => format!(
-            "opened {} (pid {pid}{modes}{})",
+            "opened {} (pid {pid}{modes}{backend_note}{})",
             place_path.display(),
             if silent { ", silent" } else { "" }
         ),
@@ -896,8 +1096,11 @@ fn run_open(
         "pid": pid,
         "studio_id": studio_id,
         "place": place_path,
+        "place_id": place_id,
         "silent": silent,
         "headless": effective_headless,
+        "headless_backend": backend,
+        "log_path": log_path,
         "no_graphics": no_graphics,
         "muted": should_mute,
         "desktop": desktop_name,
@@ -964,13 +1167,34 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         #[cfg(windows)]
         return sessions::close(cli, pid, force);
         #[cfg(not(windows))]
-        return Err(format!("managed close requires Windows ({pid:?}, force={force})").into());
+        {
+            if pid.is_some() || force {
+                return Err(format!("managed close by --pid/--force requires Windows ({pid:?}, force={force})").into());
+            }
+            let mut client = Client::connect()?;
+            let list = studios(&mut client)?;
+            let selected = working::resolve(&list, cli.studio.as_deref())?;
+            let id = field(&selected, "id");
+            if selected["headless"] != true {
+                return Err("non-Windows close supports native headless Studios only; close GUI windows manually".into());
+            }
+            client.close_place(id, false)?;
+            if working::read()?.as_deref() == Some(id) {
+                working::clear()?;
+            }
+            print(
+                cli,
+                &json!({"studio_id": id, "closed": true, "discarded": false, "method": "close_place"}),
+                &format!("closed Studio {id}"),
+            );
+            return Ok(());
+        }
     }
     if let Command::Use { target, clear } = &cli.command {
         return working::set(cli, target.as_deref(), *clear);
     }
-    if matches!(cli.command, Command::Doctor) {
-        return run_doctor(cli);
+    if let Command::Doctor { probe } = cli.command {
+        return run_doctor(cli, probe);
     }
     if let Command::Build { target, output } = &cli.command {
         let result = place::build(target.as_deref().unwrap_or(Path::new(".")), output)?;
@@ -1016,8 +1240,10 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         temporary, persistent, reason, idle_timeout, new,
         limits,
         target,
+        place_id,
         silent,
         headless,
+        headless_backend,
         no_graphics,
         viewport,
         mute,
@@ -1033,15 +1259,22 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         if !cfg!(windows) && (*persistent || reason.is_some()) {
             return Err("managed launches require Windows".into());
         }
+        let is_temporary = if place_id.is_some() {
+            false
+        } else {
+            *temporary || (cfg!(windows) && background && !*persistent)
+        };
         return run_open(
             cli,
-            *temporary || (cfg!(windows) && background && !*persistent),
+            is_temporary,
             *idle_timeout,
             *new,
             *limits,
             target.as_deref(),
+            *place_id,
             *silent,
             *headless || *no_graphics || *temporary,
+            *headless_backend,
             *no_graphics,
             viewport.as_deref(),
             if *audio {
@@ -1207,14 +1440,23 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         let managed = Vec::<Value>::new();
         let details = |s: &Value| {
             let owner = field(s, "owner");
+            let headless_tag = if s["headless"] == true {
+                "  headless"
+            } else {
+                ""
+            };
+            let backend_tag = s["headless_backend"]
+                .as_str()
+                .map(|b| format!("  backend={b}"))
+                .unwrap_or_default();
             match s["pid"].as_u64() {
                 Some(pid) => {
                     let ram = s["ram_bytes"].as_u64()
                         .map(|v| format!("{} MiB", v >> 20))
                         .unwrap_or_else(|| "RAM unknown".into());
-                    format!("  {owner}  pid {pid}  {ram}  {}s", s["age_seconds"])
+                    format!("  {owner}{headless_tag}{backend_tag}  pid {pid}  {ram}  {}s", s["age_seconds"])
                 }
-                None => format!("  {owner}"),
+                None => format!("  {owner}{headless_tag}{backend_tag}"),
             }
         };
         let mut lines = studios
@@ -1340,6 +1582,29 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             let (val, text) = input::run(&mut client, id, action)?;
             print(cli, &val, &text);
         }
+        Command::Profile {
+            seconds,
+            target_fps,
+            top,
+            save,
+            compare,
+        } => {
+            if !available(&state(&mut client, id)?, "Client") {
+                return Err("profile requires an active Client playtest".into());
+            }
+            #[cfg(windows)]
+            let selected = sessions::annotate(vec![selected.clone()])?.0.remove(0);
+            let pid = selected["pid"].as_u64().unwrap_or_default() as u32;
+            let options = crate::profile::Options {
+                seconds: *seconds,
+                target_fps: *target_fps,
+                top: *top,
+                save: save.as_deref(),
+                compare: compare.as_deref(),
+            };
+            let (val, text) = crate::profile::run(&mut client, id, pid, options)?;
+            print(cli, &val, &text);
+        }
         Command::Video { action } => {
             let (val, text) = video::run(&mut client, id, action)?;
             print(cli, &val, &text);
@@ -1425,12 +1690,12 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             if let Some(notes) = notes {
                 args["notes"] = json!(notes);
             }
-            let result = payload(&client.call("save_place", args)?);
+            let mut result = payload(&client.call("save_place", args)?);
             let status = field(&result, "status");
             if ["NeedsUserAction", "Busy", "Failed"].contains(&status) {
                 return Err(format!("save {status}: {}", field(&result, "message")).into());
             }
-            let message = if result.get("notesSaved") == Some(&Value::Bool(false)) {
+            let mut message = if result.get("notesSaved") == Some(&Value::Bool(false)) {
                 format!("{result}")
             } else {
                 format!(
@@ -1439,6 +1704,11 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                     if status.is_empty() { "saved" } else { status }
                 )
             };
+            if status == "NotNeeded" && selected["headless"] == true {
+                let note = "official headless Studio may answer NotNeeded for attribute-only edits";
+                result["note"] = json!(note);
+                message.push_str(&format!(" ({note})"));
+            }
             print(cli, &result, &message);
         }
         #[cfg(windows)]
@@ -1446,7 +1716,7 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         Command::Ls
         | Command::Close { .. }
         | Command::Use { .. }
-        | Command::Doctor
+        | Command::Doctor { .. }
         | Command::Stage { .. }
         | Command::Build { .. }
         | Command::Publish(_)

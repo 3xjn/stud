@@ -221,14 +221,15 @@ pub(super) fn run(cli: &Cli, args: &ExecArgs) -> Result<()> {
         temp.0.clone()
     };
     let fast = !play && args.snap.is_none() && !args.mcp && !args.limits.routes_gpu();
-    let env = headless::env_overrides(&exe, fast || args.no_graphics, dims)?;
-    let mut opts = SpawnOptions {
-        desktop_spec: None,
-        env_overrides: &env,
-        hide_window: fast || args.no_graphics,
-        limits: args.limits,
-    };
     if fast {
+        let env = headless::env_overrides(&exe, true, dims)?;
+        let opts = SpawnOptions {
+            desktop_spec: None,
+            env_overrides: &env,
+            hide_window: true,
+            log_path: None,
+            limits: args.limits,
+        };
         return native(
             cli,
             &exe,
@@ -240,59 +241,133 @@ pub(super) fn run(cli: &Cli, args: &ExecArgs) -> Result<()> {
             start,
         );
     }
+    let backend = headless::resolve_backend(Some(&exe), args.headless_backend, dims.is_some())?;
+    let is_native = backend == headless::Backend::Native;
+    // Always run official `--headless` on a disposable copy so `close_place` can never overwrite a user file.
+    let native_temp;
+    let path = if is_native && target.is_file() && Format::from_path(target).is_some() {
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("place");
+        let ext = target
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rbxl");
+        let copy = TempFile::reserve(
+            std::env::temp_dir().join(format!("stud-exec-{stem}-{tag}.{ext}")),
+        )?;
+        fs::copy(&path, &copy.0)?;
+        let copy_path = copy.0.clone();
+        native_temp = copy;
+        let _ = &native_temp;
+        copy_path
+    } else {
+        path
+    };
+    let log_file = if is_native {
+        Some(TempFile(
+            std::env::temp_dir().join(format!("stud-exec-{tag}.log")),
+        ))
+    } else {
+        None
+    };
+    let env = if is_native {
+        Vec::new()
+    } else {
+        headless::env_overrides(&exe, args.no_graphics, dims)?
+    };
     let mut client = Client::connect_until(Some(deadline))?;
     let before = studios(&mut client)?
         .into_iter()
         .filter_map(|s| s["id"].as_str().map(str::to_owned))
         .collect();
-    let guard = desktop::create_hidden_desktop(&format!("stud-exec-{tag}"));
+    let guard = if is_native {
+        None
+    } else {
+        desktop::create_hidden_desktop(&format!("stud-exec-{tag}"))
+    };
     let spec = guard.as_ref().map(desktop::DesktopGuard::desktop_spec);
-    opts.desktop_spec = spec.as_deref();
-    let argv = [path.display().to_string()];
+    let opts = SpawnOptions {
+        desktop_spec: spec.as_deref(),
+        env_overrides: &env,
+        hide_window: !is_native && args.no_graphics,
+        log_path: log_file.as_ref().map(|f| f.0.as_path()),
+        limits: args.limits,
+    };
+    let argv = if is_native {
+        headless::native_args(Some(&path), None)?
+    } else {
+        vec![headless::clean_path(&path).display().to_string()]
+    };
     #[cfg(windows)]
     let (process, _lifetime, mut slot) = super::sessions::launch_exec(&exe, &argv, opts, &path)?;
     #[cfg(not(windows))]
     let process = desktop::launch(&exe, &argv, opts)?;
-    let studio = EphemeralStudio(process);
+    let mut studio = EphemeralStudio(process);
     let pid = studio.0.pid();
     let _audio_guard =
         PidAudioGuard::start(pid, true, deadline.saturating_duration_since(Instant::now()));
-    let id = wait_for_open(&mut client, &before, &path, deadline)
-        .ok_or("timed out waiting for headless Studio to open the place")?;
+    let id = wait_for_open(
+        &mut client,
+        &before,
+        &path,
+        None,
+        deadline,
+        || studio.0.try_exited(),
+        log_file.as_ref().map(|f| f.0.as_path()),
+    )?;
     #[cfg(windows)]
     slot.connected(&id)?;
-    multi::set_target_mute(&mut client, &id, Some(pid), true)?;
-    if play {
-        transition(&mut client, &id, true, remaining(deadline)?)?;
+    let outcome = (|| -> Result<()> {
+        multi::set_target_mute(&mut client, &id, Some(pid), true)?;
+        if play {
+            transition(&mut client, &id, true, remaining(deadline)?)?;
+        }
+        let mut result = Value::Null;
+        if let Some(src) = source {
+            client.timeout = remaining(deadline)?;
+            let code = prepare_run_code(vm, &src, args.plugin, client.timeout);
+            result = client.execute(&id, vm, &code)?;
+        }
+        let snap = args
+            .snap
+            .as_ref()
+            .map(|out| capture(&mut client, &id, out, args.pos, args.look))
+            .transpose()?;
+        let mut summary = format!("executed in {vm}");
+        if !result.is_null() {
+            summary.push_str(&format!(
+                "\n{}",
+                result.as_str().unwrap_or(&result.to_string())
+            ));
+        }
+        if let Some(out) = &args.snap {
+            summary.push_str(&format!("\nsaved {}", out.display()));
+        }
+        let mut report = json!({
+            "ok": true,
+            "engine": "mcp",
+            "headless_backend": backend,
+            "vm": vm,
+            "play": play,
+            "result": result,
+            "snap": snap,
+            "elapsed_ms": start.elapsed().as_millis()
+        });
+        args.limits.report(&mut report);
+        if !args.limits.is_empty() {
+            summary.push_str(&format!("\nlimits: {}", args.limits.summary()));
+        }
+        print(cli, &report, &summary);
+        Ok(())
+    })();
+    if is_native {
+        client.timeout = Duration::from_secs(5);
+        let _ = client.close_place(&id, true);
+        let _ = studio.0.wait_or_terminate(Duration::from_secs(5));
     }
-    let mut result = Value::Null;
-    if let Some(src) = source {
-        client.timeout = remaining(deadline)?;
-        let code = prepare_run_code(vm, &src, args.plugin, client.timeout);
-        result = client.execute(&id, vm, &code)?;
-    }
-    let snap = args
-        .snap
-        .as_ref()
-        .map(|out| capture(&mut client, &id, out, args.pos, args.look))
-        .transpose()?;
-    let mut summary = format!("executed in {vm}");
-    if !result.is_null() {
-        summary.push_str(&format!(
-            "\n{}",
-            result.as_str().unwrap_or(&result.to_string())
-        ));
-    }
-    if let Some(out) = &args.snap {
-        summary.push_str(&format!("\nsaved {}", out.display()));
-    }
-    let mut report = json!({"ok":true,"engine":"mcp","vm":vm,"play":play,"result":result,"snap":snap,"elapsed_ms":start.elapsed().as_millis()});
-    args.limits.report(&mut report);
-    if !args.limits.is_empty() {
-        summary.push_str(&format!("\nlimits: {}", args.limits.summary()));
-    }
-    print(cli, &report, &summary);
-    Ok(())
+    outcome
 }
 
 #[cfg(test)]

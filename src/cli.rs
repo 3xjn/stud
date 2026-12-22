@@ -28,7 +28,11 @@ pub enum Command {
         clear: bool,
     },
     /// Check local Roblox Studio, MCP, desktop, and Open Cloud health.
-    Doctor,
+    Doctor {
+        /// Query StudioMCP `tools/list` and raw `list_roblox_studios` schemas.
+        #[arg(long)]
+        probe: bool,
+    },
     /// Compare the last sync, local project, Studio Edit and the Git upstream.
     Status {
         target: Option<PathBuf>,
@@ -132,12 +136,18 @@ pub enum Command {
         limits: ResourceArgs,
         /// Project file, directory, or prebuilt .rbxl/.rbxlx file.
         target: Option<PathBuf>,
+        /// Open a Roblox / Team Create place by place ID (always persistent; saves to Roblox).
+        #[arg(long, conflicts_with_all = ["target", "temporary", "idle_timeout"])]
+        place_id: Option<u64>,
         /// Run Studio on an isolated background desktop (Windows).
         #[arg(long)]
         silent: bool,
         /// Launch headless.
         #[arg(long)]
         headless: bool,
+        /// Headless backend: auto (native >= 0.752.400.7521754 unless --viewport), native, or qpa.
+        #[arg(long, value_enum, default_value_t = crate::headless::BackendChoice::Auto)]
+        headless_backend: crate::headless::BackendChoice,
         /// Disable viewport rendering (implies --headless).
         #[arg(long)]
         no_graphics: bool,
@@ -219,6 +229,24 @@ pub enum Command {
         /// Polling interval for --follow.
         #[arg(long, default_value = "500ms", value_parser = duration)]
         interval: Duration,
+    },
+    /// Profile a playing client in two passes (frame times, then Luau CPU).
+    Profile {
+        /// Seconds per pass.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=300))]
+        seconds: u32,
+        /// Count frames slower than 1000 / target FPS milliseconds.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..))]
+        target_fps: u32,
+        /// Number of functions ranked by self time.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+        top: u32,
+        /// Write the JSON profile to a file.
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Report changes from a saved profile with the same target FPS.
+        #[arg(long)]
+        compare: Option<PathBuf>,
     },
     /// Capture the viewport as PNG or JPEG.
     Snap {
@@ -306,6 +334,9 @@ pub struct ExecArgs {
     /// Force StudioMCP execution even for Edit-mode scripts.
     #[arg(long)]
     pub mcp: bool,
+    /// Headless backend: auto (native >= 0.752.400.7521754 unless --viewport), native, or qpa.
+    #[arg(long, value_enum, default_value_t = crate::headless::BackendChoice::Auto)]
+    pub headless_backend: crate::headless::BackendChoice,
     /// Overall timeout (e.g. 45s, 2m).
     #[arg(long, default_value = "45s", value_parser = duration)]
     pub timeout: Duration,

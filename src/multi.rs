@@ -445,6 +445,7 @@ pub fn start(args: &MultiStartArgs) -> Result<MultiSession> {
         desktop_spec: desktop_spec.as_deref(),
         env_overrides: &env,
         hide_window: args.no_graphics,
+        log_path: None,
         limits: args.limits,
     };
 
@@ -613,6 +614,7 @@ pub fn add_clients(count: usize, timeout: Duration) -> Result<MultiSession> {
         desktop_spec: desktop_spec.as_deref(),
         env_overrides: &env,
         hide_window: session.no_graphics,
+        log_path: None,
         limits: session.limits,
     };
     let start_idx = session.clients.iter().map(|c| c.index).max().unwrap_or(0) + 1;

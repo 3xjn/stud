@@ -102,6 +102,14 @@ pub fn discover() -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
+        if let Ok(studio) = studio_bin() {
+            if let Some(parent) = studio.parent() {
+                let binary = parent.join("StudioMCP.exe");
+                if binary.is_file() {
+                    return Ok(binary);
+                }
+            }
+        }
         if let Ok(content) = content_dir() {
             if let Some(parent) = content.parent() {
                 let binary = parent.join("StudioMCP.exe");
@@ -208,6 +216,7 @@ impl Client {
     pub(crate) fn connect_until(deadline: Option<Instant>) -> Result<Self> {
         let binary = discover()?;
         let mut child = hidden_command(&binary)
+            .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -360,6 +369,98 @@ impl Client {
             json!({"studio_id":studio,"datamodel_type":vm,"code":code}),
         )
         .map(|r| payload(&r))
+    }
+    pub fn list_tools(&mut self) -> Result<Vec<Value>> {
+        let result = self.request("tools/list", json!({}))?;
+        Ok(result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+    /// Calls `close_place`, discovering any save/discard boolean parameter from `tools/list`.
+    /// When `discard` is true, returns an error only if the tool explicitly lacks any way to skip saving
+    /// (callers operating on a disposable temp copy can pass `force_even_if_saving` via `close_place_checked`).
+    pub fn close_place(&mut self, studio: &str, discard: bool) -> Result<(Value, bool)> {
+        let tools = self.list_tools().unwrap_or_default();
+        let schema = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some("close_place"))
+            .map(|t| &t["inputSchema"]);
+        let (args, discard_applied) = close_place_args(studio, discard, schema);
+        let res = payload(&self.call("close_place", args)?);
+        Ok((res, discard_applied))
+    }
+}
+
+/// Builds arguments for `close_place`, honoring whichever discard/save boolean property the build exposes.
+/// Returns `(arguments, discard_applied)`.
+pub fn close_place_args(studio: &str, discard: bool, schema: Option<&Value>) -> (Value, bool) {
+    let mut args = json!({ "studio_id": studio });
+    let mut applied = !discard;
+    if let Some(props) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        if let Some(name) = props.iter().find_map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let is_bool = v.get("type").and_then(Value::as_str) == Some("boolean");
+            (is_bool
+                && (lower.contains("discard")
+                    || lower.contains("skip_save")
+                    || lower.contains("skipsave")
+                    || lower.contains("no_save")
+                    || lower.contains("nosave")))
+            .then_some(k)
+        }) {
+            args[name] = json!(discard);
+            applied = true;
+        } else if let Some(name) = props.iter().find_map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let is_bool = v.get("type").and_then(Value::as_str) == Some("boolean");
+            (is_bool && lower.contains("save")).then_some(k)
+        }) {
+            args[name] = json!(!discard);
+            applied = true;
+        }
+    }
+    (args, applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_place_args_discovers_discard_or_save_property() {
+        let (args, applied) = close_place_args("s1", true, None);
+        assert_eq!(args, json!({"studio_id": "s1"}));
+        assert!(!applied);
+
+        let only_id = json!({"properties": {"studio_id": {"type": "string"}}});
+        let (args, applied) = close_place_args("s1", true, Some(&only_id));
+        assert_eq!(args, json!({"studio_id": "s1"}));
+        assert!(!applied);
+
+        let discard_schema = json!({"properties": {"studio_id": {"type": "string"}, "discard_changes": {"type": "boolean"}}});
+        assert_eq!(
+            close_place_args("s1", true, Some(&discard_schema)),
+            (json!({"studio_id": "s1", "discard_changes": true}), true)
+        );
+        assert_eq!(
+            close_place_args("s1", false, Some(&discard_schema)),
+            (json!({"studio_id": "s1", "discard_changes": false}), true)
+        );
+
+        let save_schema = json!({"properties": {"studio_id": {"type": "string"}, "save_changes": {"type": "boolean"}}});
+        assert_eq!(
+            close_place_args("s1", true, Some(&save_schema)),
+            (json!({"studio_id": "s1", "save_changes": false}), true)
+        );
+        assert_eq!(
+            close_place_args("s1", false, Some(&save_schema)),
+            (json!({"studio_id": "s1", "save_changes": true}), true)
+        );
     }
 }
 impl Drop for Client {

@@ -8,6 +8,7 @@ pub mod limits;
 pub mod mcp_client;
 pub mod multi;
 mod place;
+mod profile;
 pub mod project;
 mod publish;
 pub mod stage;
